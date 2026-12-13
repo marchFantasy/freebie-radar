@@ -1,16 +1,17 @@
 import { config, pushEnabled } from "./config.ts";
-import { all, get, run } from "./db.ts";
-import { matchesEntryNoise, shouldReview } from "./enrich/ai.ts";
+import { all, get, run, tx } from "./db.ts";
+import { aiReady, matchesEntryNoise } from "./enrich/ai.ts";
 import { mergeKey, TitleDeduper, type DedupeEntry } from "./enrich/index.ts";
 import { hasValueSignal, URGENT } from "./enrich/noise.ts";
 import { filterPushDuplicatesWithAi, type DedupCandidate } from "./enrich/ai-dedup.ts";
-import { getAiSettings } from "./enrich/ai-settings.ts";
+import { getAiSettings, type AiSettings } from "./enrich/ai-settings.ts";
 import { KIND_LABEL, type ContentKind } from "./enrich/kind.ts";
 import { OBTAIN_LABEL } from "./enrich/obtain.ts";
 import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
-import { sendTelegram } from "./telegram.ts";
+import { isPermanentTelegramError, sendTelegram } from "./telegram.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { CATEGORY_SET, KIND_ORDER, OBTAIN_SET } from "../shared/taxonomy.ts";
+import { broadcastGlobalPush, toPushItemPayload } from "./push-ws.ts";
 
 /* ------------------------------------------------------------------ *
  * 推送设置（存在 settings 表，网页可改，无需重启）
@@ -75,8 +76,11 @@ export type PushSettings = {
   quietEnabled: boolean;
   /** 静默时段 "23:30-08:00" */
   quietHours: string;
-  /** 投递渠道：telegram 用个人 Bot，webhook 用自定义 HTTP 端点（QQ 桥 / Bark / 飞书 / Slack 都能接） */
-  deliverVia: "telegram" | "webhook";
+  /**
+   * 投递渠道：telegram 用个人 Bot，webhook 用自定义 HTTP 端点（QQ 桥 / Bark / 飞书 / Slack 都能接），
+   * app = 不外发，只走推送引擎（频控 / 去重 / 静默 / AI 判定），投递成功后广播给该用户的 App 长连接。
+   */
+  deliverVia: "telegram" | "webhook" | "app";
   /** webhook 地址，POST JSON；留空则不投递 */
   webhookUrl: string;
   /** 可选：随请求带 X-Radar-Secret 头，方便接收端校验来源 */
@@ -233,11 +237,19 @@ function normalizeSourceIds(v: unknown): string[] {
   return [...new Set(v.filter((x): x is string => typeof x === "string").map((s) => s.trim().slice(0, 100)).filter(Boolean))].slice(0, 200);
 }
 
-export function normalizeSettings(raw: Partial<PushSettings>, base: PushSettings = DEFAULT_SETTINGS): PushSettings {
-  const instantScore = numOr(raw.instantScore, base.instantScore, 0, 100);
-  const rawBatchScore = numOr(raw.batchScore, base.batchScore, 0, 100);
-  const batchScore = Math.min(rawBatchScore, instantScore);
+/** 允许被「强制取自 base」的键：只有 copyFromGlobal 会用到，其余字段仍按 `"x" in raw` 的既有规则。 */
+export type ForcedSettingsKey = "kinds" | "obtainModes" | "categories" | "instantScore" | "batchScore";
 
+export function normalizeSettings(
+  raw: Partial<PushSettings>,
+  base: PushSettings = DEFAULT_SETTINGS,
+  forceKeys: readonly ForcedSettingsKey[] = [],
+): PushSettings {
+  const forced = new Set<ForcedSettingsKey>(forceKeys);
+  // forced 的键整份取自 base：客户端带全量 settings 时也不会把「采纳全站规则」覆盖掉
+  const instantScore = forced.has("instantScore") ? base.instantScore : numOr(raw.instantScore, base.instantScore, 0, 100);
+  const rawBatchScore = forced.has("batchScore") ? base.batchScore : numOr(raw.batchScore, base.batchScore, 0, 100);
+  const batchScore = Math.min(rawBatchScore, instantScore);
   let aiFallbackMode: AiFallbackMode = base.aiFallbackMode;
   if (raw.aiFallbackMode === "strict" || raw.aiFallbackMode === "rule_fallback" || raw.aiFallbackMode === "ignore_ai") {
     aiFallbackMode = raw.aiFallbackMode;
@@ -263,7 +275,7 @@ export function normalizeSettings(raw: Partial<PushSettings>, base: PushSettings
     maxPerBatch: numOr(raw.maxPerBatch, base.maxPerBatch, 1, 20),
     quietEnabled: typeof raw.quietEnabled === "boolean" ? raw.quietEnabled : base.quietEnabled,
   quietHours: typeof raw.quietHours === "string" ? raw.quietHours : base.quietHours,
-  deliverVia: raw.deliverVia === "webhook" || raw.deliverVia === "telegram" ? raw.deliverVia : base.deliverVia,
+  deliverVia: raw.deliverVia === "webhook" || raw.deliverVia === "telegram" || raw.deliverVia === "app" ? raw.deliverVia : base.deliverVia,
   webhookUrl: typeof raw.webhookUrl === "string" ? raw.webhookUrl.trim().slice(0, 500) : base.webhookUrl,
   webhookSecret: typeof raw.webhookSecret === "string" ? raw.webhookSecret.trim().slice(0, 200) : base.webhookSecret,
     quietAction: raw.quietAction === "drop" || raw.quietAction === "batch" ? raw.quietAction : base.quietAction,
@@ -280,10 +292,10 @@ export function normalizeSettings(raw: Partial<PushSettings>, base: PushSettings
     customHeader: typeof raw.customHeader === "string" ? raw.customHeader.trim().slice(0, 60) : base.customHeader,
     dedupeByTitle: typeof raw.dedupeByTitle === "boolean" ? raw.dedupeByTitle : base.dedupeByTitle,
     maxPrice: "maxPrice" in raw ? normalizeMaxPrice(raw.maxPrice) : base.maxPrice,
-    obtainModes: "obtainModes" in raw ? normalizeObtain(raw.obtainModes) : base.obtainModes,
-    kinds: "kinds" in raw ? normalizeKinds(raw.kinds) : base.kinds,
+    obtainModes: forced.has("obtainModes") ? base.obtainModes : "obtainModes" in raw ? normalizeObtain(raw.obtainModes) : base.obtainModes,
+    kinds: forced.has("kinds") ? base.kinds : "kinds" in raw ? normalizeKinds(raw.kinds) : base.kinds,
     routes: "routes" in raw ? normalizeRoutes(raw.routes) : base.routes,
-    categories: "categories" in raw ? normalizeCategories(raw.categories) : base.categories,
+    categories: forced.has("categories") ? base.categories : "categories" in raw ? normalizeCategories(raw.categories) : base.categories,
     prioritizeSubscribed: typeof raw.prioritizeSubscribed === "boolean" ? raw.prioritizeSubscribed : base.prioritizeSubscribed,
     applyToDigest: typeof raw.applyToDigest === "boolean" ? raw.applyToDigest : base.applyToDigest,
   };
@@ -360,6 +372,8 @@ export function priceAllowed(
 export function aiAllowed(
   item: { title: string; score: number; codes: string[]; aiKeep?: boolean | null; kind?: string | null },
   onlyAiKeepOrSettings: boolean | PushSettings,
+  /** 事件级 AI 设置快照：事件里逐条调用时由调用方读一次传进来，省掉每条候选一次读库 */
+  aiSettings: AiSettings = getAiSettings(),
 ): boolean {
   const mode: AiFallbackMode =
     typeof onlyAiKeepOrSettings === "boolean"
@@ -372,7 +386,9 @@ export function aiAllowed(
   if (item.aiKeep === false || item.kind === "noise") return false;
   if (item.aiKeep === true) return true;
   // 还没有 AI 结论（aiKeep === null | undefined）
-  if (!shouldReview()) return true;
+  // shouldReview() === aiReady()，只是这里判定的是调用方传进来的设置快照：
+  // 一次事件 N 条候选只读一次库，而不是每条候选各读一次
+  if (!aiReady(aiSettings)) return true;
   if (mode === "strict") return false;
   return item.codes.length > 0 || (item.score >= 70 && hasValueSignal(item.title, item.kind));
 }
@@ -449,11 +465,12 @@ export function checkPushFilter(
     publishedAt?: string | null;
   },
   s: PushSettings,
+  aiSettings: AiSettings = getAiSettings(),
 ): FilterRejectReason | null {
   if (!freshEnoughForPush(item.publishedAt, s.maxAgeHours)) return "stale";
   if (!sourceAllowed(item.sourceId, s)) return "source";
   if (!langAllowed(item, s)) return "lang";
-  if (!aiAllowed(item, s)) return "ai";
+  if (!aiAllowed(item, s, aiSettings)) return "ai";
 
   const hasEnabledRoutes = s.routes?.some((r) => r.enabled);
   if (hasEnabledRoutes) {
@@ -484,8 +501,9 @@ export function passesPushFilters(
     publishedAt?: string | null;
   },
   s: PushSettings,
+  aiSettings: AiSettings = getAiSettings(),
 ): boolean {
-  return checkPushFilter(item, s) === null;
+  return checkPushFilter(item, s, aiSettings) === null;
 }
 
 function matchSubscriptions(item: { title: string; summary?: string | null }, keywords: string[]): string[] {
@@ -631,10 +649,16 @@ export function isQuietNow(s = getPushSettings(), at = new Date()): boolean {
  * 候选筛选
  * ------------------------------------------------------------------ */
 
-type Decision = { push: boolean; reason: string; urgent: boolean; route?: PushRoute | null };
+export type Decision = { push: boolean; reason: string; urgent: boolean; route?: PushRoute | null };
 
-function decide(item: FreshItem, s: PushSettings, subHits: string[], route: PushRoute | null = null): Decision {
-  if (matchesEntryNoise(item.title)) return { push: false, reason: "", urgent: false, route };
+export function decide(
+  item: FreshItem,
+  s: PushSettings,
+  subHits: string[],
+  route: PushRoute | null = null,
+  aiSettings: AiSettings = getAiSettings(),
+): Decision {
+  if (matchesEntryNoise(item.title, aiSettings)) return { push: false, reason: "", urgent: false, route };
   if (s.aiFallbackMode !== "ignore_ai" && (item.aiKeep === false || item.kind === "noise")) {
     return { push: false, reason: "", urgent: false, route };
   }
@@ -654,8 +678,8 @@ function decide(item: FreshItem, s: PushSettings, subHits: string[], route: Push
   return { push: false, reason: "", urgent: false, route };
 }
 
-function canEnterBatch(item: FreshItem, s: PushSettings, d: Decision): boolean {
-  if (matchesEntryNoise(item.title)) return false;
+export function canEnterBatch(item: FreshItem, s: PushSettings, d: Decision, aiSettings: AiSettings = getAiSettings()): boolean {
+  if (matchesEntryNoise(item.title, aiSettings)) return false;
   if (s.aiFallbackMode !== "ignore_ai" && (item.aiKeep === false || item.kind === "noise")) return false;
   // 已通过 AI 验真或命中白嫖/特价/开源任一频道价值信号即可进攒批，不再被纯中文 DEAL_HINT 卡死
   const hasSignal = item.aiKeep === true || hasValueSignal(item.title, item.kind);
@@ -713,18 +737,271 @@ export function planInstant(instantCount: number, s: PushSettings, usedThisHour:
  * ------------------------------------------------------------------ */
 
 type QueueItem = { id: number; sourceId: string; item: FreshItem; subHits?: string[]; route?: PushRoute | null; reason?: string };
+/** 队列上限：原实现是 `slice(-200)` 静默截断，现在超限会删最旧的并打日志。 */
+const QUEUE_LIMIT = 200;
+/** 同一条最多重试几次：到顶后在 push_pending 里留 last_error，不再入队（避免打爆下游）。 */
+const MAX_SEND_ATTEMPTS = 8;
+/**
+ * 认领租期：认领后这么久还没发出去的，允许被别的进程重新认领。
+ * 取 5 分钟是为了「进程崩溃后不用人工捞」——正常一次 flush 在秒级完成，租期只兜崩溃。
+ */
+const CLAIM_TTL_MS = 5 * 60_000;
+/** 认领者标识：写进 push_pending_claims 便于排查是谁拿着。 */
+const CLAIM_OWNER = `pid-${process.pid}`;
 let queue: QueueItem[] = [];
 let flushTimer: NodeJS.Timeout | null = null;
 let schedulerStarted = false;
+/** 防止定时器与手动「立即发送」并发跑两遍，把同一批发两次。 */
+let flushing = false;
 
+/** 队列长度以库为准：内存那份只是本次进程里的副本，跨进程写入的待发行也必须算进来。 */
 export function queueSize(): number {
-  return queue.length;
+  return pushPendingStats().pending;
 }
 
-function enqueue(entries: QueueItem[]): void {
+/**
+ * 队列落库（表 `push_pending`，迁移 v35）。
+ *
+ * 以前 `queue` 只是一个内存数组 + `slice(-200)`：进程重启就丢（用户收不到已承诺的推送），
+ * 超过 200 条静默截断、连日志都没有。现在每条入队都写一行，启动时按行恢复。
+ *
+ * 粒度说明：这个队列是**全局广播**队列，一条元素 = 一个条目（`enqueue` 按 item_id 去重），
+ * 所以 `UNIQUE(item_id)` 是正确的；面向单个用户的投递走 user-push 自己的
+ * `user_push_deliveries` 表（per user × item），不经过这里。
+ */
+type PendingRow = { row_id: number; item_id: number; source_id: string; payload: string; attempts: number };
+
+function insertPending(entry: QueueItem): void {
+  run(
+    "INSERT OR IGNORE INTO push_pending (item_id, source_id, payload, attempts, created_at) VALUES (?, ?, ?, 0, ?)",
+    entry.id,
+    entry.sourceId,
+    JSON.stringify({ item: entry.item, subHits: entry.subHits, route: entry.route ?? null, reason: entry.reason }),
+    new Date().toISOString(),
+  );
+}
+
+function removePending(itemIds: readonly number[]): void {
+  if (!itemIds.length) return;
+  const placeholders = itemIds.map(() => "?").join(",");
+  run(`DELETE FROM push_pending WHERE item_id IN (${placeholders})`, ...itemIds);
+  // 认领行跟着走：否则同一 item id 再次入队时会被一条过期认领挡住（最多挡一个租期）
+  run(`DELETE FROM push_pending_claims WHERE item_id IN (${placeholders})`, ...itemIds);
+  // 永久失败标记跟着走：否则同一 item id 再次入队会被它挡住，永远发不出去
+  run(`DELETE FROM push_permanent_failures WHERE item_id IN (${placeholders})`, ...itemIds);
+}
+
+/** 释放认领（发送失败要立刻让下一次 flush 能重试，不必等租期到期）。 */
+function releaseClaims(itemIds: readonly number[]): void {
+  if (!itemIds.length) return;
+  const placeholders = itemIds.map(() => "?").join(",");
+  run(`DELETE FROM push_pending_claims WHERE item_id IN (${placeholders})`, ...itemIds);
+}
+/**
+ * 发送失败：按「能不能重试」分开处理，并记 last_error。
+ *
+ * - **可重试**（网络错误 / AbortSignal 超时 / 5xx / 429 限流）：attempts + 1 回队，
+ *   到 MAX_SEND_ATTEMPTS 后不再重试（givenUp）。
+ * - **永久失败**（4xx：400 文本超限、401 token 失效、403 bot 被踢、404 chat 不存在）：
+ *   **完全不动 attempts**，只落一条 push_permanent_failures 标记。这类错误重试 8 轮也不会变好，
+ *   以前这么干的结果是「配置错了整批静默消失、面板上一切正常」，现在它会被算进
+ *   pushPendingStats().permanentlyFailed 并在推送面板上显示出来。
+ *
+ * 返回「还能继续重试」的 item id 集合（永久失败与已到上限的都不在里面）。
+ */
+function markPendingFailure(itemIds: readonly number[], err: unknown): Set<number> {
+  const message = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+  const permanent = isPermanentTelegramError(err);
+  const retryable = new Set<number>();
+  const now = new Date().toISOString();
+  tx(() => {
+    for (const itemId of itemIds) {
+      run("UPDATE push_pending SET last_error = ? WHERE item_id = ?", message, itemId);
+      if (permanent) {
+        run(
+          `INSERT INTO push_permanent_failures (item_id, error, failed_at) VALUES (?, ?, ?)
+           ON CONFLICT(item_id) DO UPDATE SET error = excluded.error, failed_at = excluded.failed_at`,
+          itemId,
+          message,
+          now,
+        );
+        continue;
+      }
+      run("UPDATE push_pending SET attempts = attempts + 1 WHERE item_id = ?", itemId);
+      const row = get<{ attempts: number }>("SELECT attempts FROM push_pending WHERE item_id = ?", itemId);
+      if ((row?.attempts ?? 0) < MAX_SEND_ATTEMPTS) retryable.add(itemId);
+    }
+  });
+  return retryable;
+}
+
+/**
+ * 启动时从表里恢复未发送项。已经重试到上限的行留在表里（带 last_error）供排查，但不再入队；
+ * 永久失败（4xx）的行同样留在表里，只是永远不再进内存队列。
+ * 返回恢复条数与「已放弃」条数。
+ */
+export function restorePending(): { restored: number; givenUp: number } {
+  const rows = all<{ item_id: number; source_id: string; payload: string; attempts: number }>(
+    `SELECT p.item_id, p.source_id, p.payload, p.attempts FROM push_pending p
+      WHERE NOT EXISTS (SELECT 1 FROM push_permanent_failures f WHERE f.item_id = p.item_id)
+      ORDER BY p.id ASC`,
+  );
   const seen = new Set(queue.map((q) => q.id));
-  for (const e of entries) if (!seen.has(e.id)) queue.push(e);
-  if (queue.length > 200) queue = queue.slice(-200);
+  let restored = 0;
+  let givenUp = 0;
+  for (const row of rows) {
+    if (row.attempts >= MAX_SEND_ATTEMPTS) {
+      givenUp += 1;
+      continue;
+    }
+    if (seen.has(row.item_id)) continue;
+    try {
+      const parsed = JSON.parse(row.payload) as { item?: FreshItem; subHits?: string[]; route?: PushRoute | null; reason?: string };
+      if (!parsed?.item) throw new Error("payload 缺少 item");
+      seen.add(row.item_id);
+      queue.push({ id: row.item_id, sourceId: row.source_id, item: parsed.item, subHits: parsed.subHits, route: parsed.route ?? null, reason: parsed.reason });
+      restored += 1;
+    } catch (err) {
+      // 坏行直接剔掉，否则每次启动都会卡在它上面
+      console.error(`[push] push_pending 第 ${row.item_id} 条 payload 损坏，已删除:`, err instanceof Error ? err.message : String(err));
+      removePending([row.item_id]);
+    }
+  }
+  return { restored, givenUp };
+}
+
+/**
+ * 从库里「原子认领」一批待发条目。
+ *
+ * 关键一：出队必须读库，不能只信启动时读进内存的那一份——否则进程 A 入库、进程 B 启动后
+ * （或本进程关掉推送再打开）内存里没有这些行，实际一条都发不出去。
+ *
+ * 关键二：必须是原子认领。只做 SELECT 的话两个进程能同时读到同一条、各发一次；
+ * 这里用一条 `INSERT … SELECT … ON CONFLICT DO UPDATE … RETURNING` 写认领表：
+ * 只要认领行不是「本进程刚写的」，另一个连接就选不到它。租期（CLAIM_TTL_MS）到期后
+ * 允许被重新认领，进程崩溃不会留下永久卡住的行。
+ */
+export const PUSH_CLAIM_SQL = `INSERT INTO push_pending_claims (item_id, claimed_at, claimed_by)
+     SELECT p.item_id, ?, ? FROM push_pending p
+      WHERE p.attempts < ?
+        AND NOT EXISTS (
+          SELECT 1 FROM push_pending_claims c
+           WHERE c.item_id = p.item_id AND c.claimed_at > ?
+        )
+        AND NOT EXISTS (SELECT 1 FROM push_permanent_failures f WHERE f.item_id = p.item_id)
+      ORDER BY p.id ASC
+      LIMIT ?
+     ON CONFLICT(item_id) DO UPDATE SET claimed_at = excluded.claimed_at, claimed_by = excluded.claimed_by
+     RETURNING item_id`;
+
+function claimPending(limit: number): QueueItem[] {
+  if (limit <= 0) return [];
+  const now = new Date().toISOString();
+  const staleBefore = new Date(Date.now() - CLAIM_TTL_MS).toISOString();
+  const claimedIds = all<{ item_id: number }>(
+    PUSH_CLAIM_SQL,
+    now,
+    CLAIM_OWNER,
+    MAX_SEND_ATTEMPTS,
+    staleBefore,
+    limit,
+  ).map((row) => row.item_id);
+  if (!claimedIds.length) return [];
+  const rows = all<{ item_id: number; source_id: string; payload: string; attempts: number }>(
+    `SELECT item_id, source_id, payload, attempts FROM push_pending WHERE item_id IN (${claimedIds.map(() => "?").join(",")}) ORDER BY id ASC`,
+    ...claimedIds,
+  );
+  const claimed: QueueItem[] = [];
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.payload) as { item?: FreshItem; subHits?: string[]; route?: PushRoute | null; reason?: string };
+      if (!parsed?.item) throw new Error("payload 缺少 item");
+      claimed.push({
+        id: row.item_id,
+        sourceId: row.source_id,
+        item: parsed.item,
+        subHits: parsed.subHits,
+        route: parsed.route ?? null,
+        reason: parsed.reason,
+      });
+    } catch (err) {
+      console.error(`[push] push_pending 第 ${row.item_id} 条 payload 损坏，已删除:`, err instanceof Error ? err.message : String(err));
+      removePending([row.item_id]);
+    }
+  }
+  if (claimed.length) {
+    // 内存里同步摘掉，防止同一批在别的路径上再被选中
+    const ids = new Set(claimed.map((entry) => entry.id));
+    queue = queue.filter((entry) => !ids.has(entry.id));
+  }
+  return claimed;
+}
+/**
+ * 队列与库里的待发 / 放弃 / 永久失败数量（面板/排查用）。
+ *
+ * 三个数互不重叠：
+ * - `pending`：还能发（attempts < 上限，且没被标永久失败）——面板上的「攒批队列」用它；
+ * - `givenUp`：重试到上限（可重试类错误累计 MAX_SEND_ATTEMPTS 次）后不再发，行留在表里供排查；
+ * - `permanentlyFailed`：4xx 这类配置性错误，一次都不重试，行同样留着带 last_error。
+ * 后两个以前没有任何出口，于是「配置错了整批发不出去」在面板上看起来一切正常。
+ */
+export function pushPendingStats(): { pending: number; givenUp: number; permanentlyFailed: number } {
+  const live = "NOT EXISTS (SELECT 1 FROM push_permanent_failures f WHERE f.item_id = push_pending.item_id)";
+  const pending = get<{ n: number }>(`SELECT COUNT(*) AS n FROM push_pending WHERE attempts < ? AND ${live}`, MAX_SEND_ATTEMPTS)?.n ?? 0;
+  const givenUp = get<{ n: number }>(`SELECT COUNT(*) AS n FROM push_pending WHERE attempts >= ? AND ${live}`, MAX_SEND_ATTEMPTS)?.n ?? 0;
+  // 只有 push_pending 里还有对应待发行的才算：标记比待发行活得久没意义（removePending 会把两者一起删）
+  const permanentlyFailed =
+    get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM push_permanent_failures f
+        WHERE EXISTS (SELECT 1 FROM push_pending p WHERE p.item_id = f.item_id)`,
+    )?.n ?? 0;
+  return { pending, givenUp, permanentlyFailed };
+}
+
+/**
+ * 恢复用：清空内存队列（模拟进程重启），不动数据库。
+ *
+ * 定时器与调度标志一起清掉：只清 `queue` 会把上一轮测试挂的 flush 定时器留到下一轮，
+ * 定时器到点后用新的用例状态再发一次，跨用例串味且难查。
+ */
+export function resetPushQueueForTests(): void {
+  queue = [];
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  schedulerStarted = false;
+}
+
+function trimQueue(): void {
+  if (queue.length <= QUEUE_LIMIT) return;
+  const dropCount = queue.length - QUEUE_LIMIT;
+  // 丢最旧的：新条目更可能还值得推（协调者确认）
+  const dropped: QueueItem[] = queue.splice(0, dropCount);
+  removePending(dropped.map((entry) => entry.id));
+  console.warn(
+    `[push] 攒批队列超过上限 ${QUEUE_LIMIT}，丢弃最旧的 ${dropCount} 条（原因：攒批窗口内消化不完；` +
+      `可调大 maxPerBatch / maxPerHour 或缩短 batchIntervalMin）`,
+  );
+}
+
+/** 入队（导出供测试与运维排查使用）：先去重落库，再进内存队列，最后按上限裁掉最旧的。 */
+export function enqueue(entries: QueueItem[]): void {
+  const seen = new Set(queue.map((q) => q.id));
+  const added: QueueItem[] = [];
+  for (const e of entries) {
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    added.push(e);
+  }
+  if (added.length) {
+    // 先落库再进内存：落库失败的条目宁可不发，也不能出现「发了但没记录」/「重启后重复发」
+    tx(() => {
+      for (const entry of added) insertPending(entry);
+    });
+    queue.push(...added);
+    trimQueue();
+  }
   // 入队即确保有定时器在跑：否则攒批关闭后再打开、或调度器晚于入队启动时，队列会一直躺着
   scheduleFlush();
 }
@@ -735,8 +1012,15 @@ function scheduleFlush(): void {
   if (!s.enabled || !pushEnabled || s.batchIntervalMin <= 0) return;
   flushTimer = setTimeout(() => {
     flushTimer = null;
-    void flushBatch();
-    scheduleFlush();
+    // 定时器是 `void` 调用的，没有地方接住 rejection：这里漏掉一个 catch，
+    // 认领之后的二次回查 / AI 去重抛错就会变成 unhandledRejection 把整个进程带走。
+    void flushBatch()
+      .catch((err: unknown) => {
+        console.error("[push] 攒批冲刷异常:", err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        scheduleFlush();
+      });
   }, s.batchIntervalMin * 60_000);
   flushTimer.unref?.();
 }
@@ -753,6 +1037,10 @@ export function startPushScheduler(): void {
   schedulerStarted = true;
   const s = getPushSettings();
   if (!s.enabled || !pushEnabled) return;
+  // 先把上次进程留下的未发送项读回来，再排定时器：否则重启等于把队列丢了
+  const { restored, givenUp } = restorePending();
+  if (restored) console.log(`[push] 从 push_pending 恢复 ${restored} 条待发条目`);
+  if (givenUp) console.log(`[push] ${givenUp} 条已超过重试上限（${MAX_SEND_ATTEMPTS} 次），保留在 push_pending 供排查，不再发送`);
   scheduleFlush();
   console.log("[push] 攒批调度已启动，间隔 " + s.batchIntervalMin + " 分钟");
 }
@@ -801,6 +1089,71 @@ export function itemBlock(sourceId: string, it: FreshItem, s: PushSettings, seq?
   return lines;
 }
 
+/**
+ * Telegram 一条消息的硬上限是 4096（按 UTF-16 长度算，`.length` 只会偏大不会偏小）。
+ * 这里按 4000 切，留几十个字符的余量避免踩边界。
+ */
+export const MAX_MESSAGE_CHARS = 4000;
+
+/**
+ * 续段标题的宽度上界（形如 `📦 续 12/34`）。
+ * 打包时按它预留，最终标题一定不会更宽，所以量出来的段长就是真实段长的上界。
+ */
+const SEGMENT_HEADER_RESERVE = 24;
+
+/** 一条条目渲染好的正文（路由头 + itemBlock 的几行），切段的最小不可分单位。 */
+export type BatchSegmentItem = { id: number; text: string };
+
+/** 一段待发正文，以及它包含的条目 id —— 失败按段重试全靠这个映射。 */
+export type BatchSegment = { text: string; itemIds: number[] };
+
+/** 续段标题：只有真的切成多段时才出现，首段仍然是原来的 batchTitle。 */
+function segmentHeader(index: number, total: number, title: string): string {
+  return index === 0 ? title : `📦 续 ${index + 1}/${total}`;
+}
+
+/**
+ * 攒批正文按**条目边界**切段。
+ *
+ * 为什么必须切：`sendMessage` 正文超 4096 时 Telegram 直接回 HTTP 400，整批一条都发不出去，
+ * 而 maxPerBatch 默认到 20、每个 block 又带标题/来源/分数/AI 理由/兑换码/URL，满批轻易溢出。
+ *
+ * 切法：只在条目之间切（绝不在一个条目的几行中间切），段序保持，每段 ≤ limit。
+ * 返回值里带上「这一段包含哪些 itemId」——发送方据此按段反馈结果：
+ * 成功段的条目写 pushed_at 并删待发行，失败段的条目留在队列里重试，
+ * 所以已成功段的条目绝不会被重发。
+ *
+ * 只有一段时输出与旧的 `[title, "", ...blocks].join("\n").trim()` 逐字节一致
+ * （标题、空行、条目之间一个空行，结尾不留空行）。
+ */
+export function splitBatchIntoSegments(
+  title: string,
+  items: readonly BatchSegmentItem[],
+  limit = MAX_MESSAGE_CHARS,
+): BatchSegment[] {
+  if (!items.length) return [];
+  const groups: BatchSegmentItem[][] = [];
+  let current: BatchSegmentItem[] = [];
+  let currentLen = 0;
+  for (const item of items) {
+    // 渲染长度 = 标题 + 一个空行 + 条目正文 + 条目之间的空行（每多一条多 2 个字符）
+    const headerLen = groups.length === 0 ? Math.max(title.length, SEGMENT_HEADER_RESERVE) : SEGMENT_HEADER_RESERVE;
+    const nextLen = headerLen + 2 + currentLen + item.text.length + 2 * current.length;
+    if (current.length && nextLen > limit) {
+      groups.push(current);
+      current = [];
+      currentLen = 0;
+    }
+    current.push(item);
+    currentLen += item.text.length;
+  }
+  if (current.length) groups.push(current);
+  return groups.map((group, index) => ({
+    text: [segmentHeader(index, groups.length, title), "", group.map((item) => item.text).join("\n\n")].join("\n").trim(),
+    itemIds: group.map((item) => item.id),
+  }));
+}
+
 /* ------------------------------------------------------------------ *
  * 即时推送
  * ------------------------------------------------------------------ */
@@ -812,10 +1165,12 @@ export async function pushInstant(sourceId: string, fresh: FreshItem[]): Promise
   if (!fresh.length) return 0;
 
   const rules = loadActiveBlockRules();
+  // 事件级快照：下面 N 条候选共用这一份 AI 设置，不再每条候选读一次库
+  const aiSettings = getAiSettings();
   const subKeywords = all<{ keyword: string }>("SELECT keyword FROM subscriptions").map((r) => r.keyword);
   const candidates = fresh.filter((it) => {
     if (isBlocked({ ...it, sourceId }, rules)) return false;
-    return passesPushFilters({ ...it, sourceId }, s);
+    return passesPushFilters({ ...it, sourceId }, s, aiSettings);
   });
   const deduper = s.dedupeByTitle ? new TitleDeduper(candidates, recentPushedSeeds(true)) : null;
 
@@ -828,7 +1183,7 @@ export async function pushInstant(sourceId: string, fresh: FreshItem[]): Promise
     if (deduper?.isDuplicate(it)) continue;
     const subHits = matchSubscriptions(it, subKeywords);
     const route = hasRoutes ? matchPushRoute(it, s.routes) : null;
-    const d = decide(it, s, subHits, route);
+    const d = decide(it, s, subHits, route, aiSettings);
 
     if (d.push && !quiet) {
       instant.push({ it, reason: d.reason, subHits, route });
@@ -836,7 +1191,7 @@ export async function pushInstant(sourceId: string, fresh: FreshItem[]): Promise
       continue;
     }
     if (quiet && s.quietAction === "drop") continue;
-    if (canEnterBatch(it, s, d)) {
+    if (canEnterBatch(it, s, d, aiSettings)) {
       batched.push({
         id: it.id,
         sourceId,
@@ -906,6 +1261,7 @@ export async function pushInstant(sourceId: string, fresh: FreshItem[]): Promise
       const now = new Date().toISOString();
       run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(it.title), it.id);
       logPush("instant", [it.id], text, 1, true, null, reason);
+      broadcastGlobalPushSafely([it]);
       sent += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -985,7 +1341,19 @@ published_at: string | null;
  * ------------------------------------------------------------------ */
 
 export async function flushBatch(force = false): Promise<number> {
-  if (!queue.length) return 0;
+  if (!queue.length && pushPendingStats().pending === 0) return 0;
+  // 定时器与手动「立即发送」可能同时触发：同一时刻只允许一个 flush，否则同一批会被发两次
+  if (flushing) return 0;
+  flushing = true;
+  try {
+    return await flushBatchInner(force);
+  } finally {
+    flushing = false;
+  }
+}
+
+async function flushBatchInner(force: boolean): Promise<number> {
+  if (!queue.length && pushPendingStats().pending === 0) return 0;
   const s = getPushSettings();
   if (!s.enabled || !pushEnabled) return 0;
   if (!force && isQuietNow(s)) return 0;
@@ -993,9 +1361,24 @@ export async function flushBatch(force = false): Promise<number> {
   const budget = Math.max(0, s.maxPerHour - pushedLastHour());
   if (!budget) return 0;
 
-  const rawTake = queue.splice(0, Math.min(s.maxPerBatch, budget));
+  // 从库里认领（不是从内存数组里 splice）：跨进程入库 / 关掉再打开推送时，内存那份可能是空的
+  const rawTake = claimPending(Math.min(s.maxPerBatch, budget));
   if (!rawTake.length) return 0;
+  // 认领已经拿到：从这里开始不管抛什么错，finally 都要把还没成功处理的认领释放掉，
+  // 否则这些条目要等一个租期（5 分钟）才可能被重试。异常也不能再冒到 `void flushBatch()`
+  // 变成 unhandledRejection（定时器那边也补了 catch，这里兜住释放）。
+  try {
+    return await deliverClaimedBatch(rawTake, s);
+  } finally {
+    releaseClaims(rawTake.map((q) => q.id));
+  }
+}
 
+/**
+ * 认领之后的全部工作：二次回查 DB → 标题/AI 去重 → 按条目边界切段 → 逐段发送并逐段落库。
+ * 认领由调用方的 finally 统一释放，这里不必（也不该）自己 releaseClaims。
+ */
+async function deliverClaimedBatch(rawTake: QueueItem[], s: PushSettings): Promise<number> {
   // 二次回查 DB，避免「队列等待期间被用户关闭 / 加了屏蔽词 / 后台 AI 判非福利」仍然发出去
   const ids = rawTake.map((q) => q.id);
   const ph = ids.map(() => "?").join(",");
@@ -1025,6 +1408,8 @@ status: string;
   );
   const rowMap = new Map(dbRows.map((r) => [r.id, r]));
   const rules = loadActiveBlockRules();
+  // 事件级快照：整批复用，避免每条待发条目各读一次 AI 设置
+  const aiSettings = getAiSettings();
   const subKeywords = all<{ keyword: string }>("SELECT keyword FROM subscriptions").map((r) => r.keyword);
   const hasRoutes = s.routes?.some((r) => r.enabled);
 
@@ -1059,11 +1444,11 @@ status: string;
       summary: r.summary,
       canonicalId: r.canonical_id,
     };
-    if (!passesPushFilters({ ...fresh, sourceId: r.source_id }, s)) continue;
+    if (!passesPushFilters({ ...fresh, sourceId: r.source_id }, s, aiSettings)) continue;
     const subHits = matchSubscriptions(fresh, subKeywords);
     const route = hasRoutes ? matchPushRoute(fresh, s.routes) : null;
-    const d = decide(fresh, s, subHits, route);
-    if (!canEnterBatch(fresh, s, d)) continue;
+    const d = decide(fresh, s, subHits, route, aiSettings);
+    if (!canEnterBatch(fresh, s, d, aiSettings)) continue;
     refreshed.push({ id: r.id, sourceId: r.source_id, item: fresh, subHits, route, reason: q.reason });
   }
 
@@ -1097,37 +1482,82 @@ status: string;
       console.log(`[push] 攒批 AI 语义去重拦截 ${intercepted.length} 条重复`);
     }
   }
+  // 这批里被二次回查 / 去重挡掉的条目不会再发：把它们的待发行删掉，别留在表里变成僵尸
+  const takeIds = new Set(take.map((q) => q.id));
+  const discarded = rawTake.filter((q) => !takeIds.has(q.id)).map((q) => q.id);
+  if (discarded.length) removePending(discarded);
   if (!take.length) return 0;
-
-  const blocks: string[] = [];
-  take.forEach((q, i) => {
-    if (hasRoutes && q.route) {
-      blocks.push(`[${q.route.header || q.route.name}]`);
-    }
-    blocks.push(...itemBlock(q.sourceId, q.item, s, i + 1, q.subHits ?? []));
-    blocks.push("");
+  // 每条条目先渲染成一块独立正文；路由头属于它下面那一条，切段时不能被切开
+  const rendered: BatchSegmentItem[] = take.map((q, i) => {
+    const lines: string[] = [];
+    if (hasRoutes && q.route) lines.push(`[${q.route.header || q.route.name}]`);
+    lines.push(...itemBlock(q.sourceId, q.item, s, i + 1, q.subHits ?? []));
+    return { id: q.id, text: lines.join("\n") };
   });
   const batchTitle = s.customHeader
     ? `${s.customHeader} · 汇总 ${take.length} 条`
     : `📦 本轮新发现 ${take.length} 条`;
-  const text = [batchTitle, "", ...blocks].join("\n").trim();
+  // 按条目边界切段（一段 ≤ MAX_MESSAGE_CHARS）：只有一段时与旧行为逐字节一致
+  const segments = splitBatchIntoSegments(batchTitle, rendered, MAX_MESSAGE_CHARS);
+  const byId = new Map(take.map((q) => [q.id, q]));
 
-  try {
-    await sendTelegram(text);
-    const now = new Date().toISOString();
-    for (const q of take) {
-      run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(q.item.title), q.id);
+  let sentCount = 0;
+  for (const [index, segment] of segments.entries()) {
+    const segmentItems = segment.itemIds.map((id) => byId.get(id)!);
+    const segmentIds = segmentItems.map((q) => q.id);
+    if (segment.text.length > MAX_MESSAGE_CHARS && segmentIds.length === 1) {
+      // 单个条目自己就超长，切不动：照样发出去。换来一条明确的 400 + last_error（永久失败），
+      // 比静默丢掉强，也能在面板上看见。
+      console.warn(
+        `[push] 条目 ${segmentIds[0]} 单条正文 ${segment.text.length} 字符，超过 ${MAX_MESSAGE_CHARS}，可能被 Telegram 拒绝`,
+      );
     }
-    logPush("batch", take.map((q) => q.id), text, take.length, true, null, summarizeReasons(take.map((q) => q.reason)));
-    console.log("[push] 攒批推送 " + take.length + " 条");
-    return take.length;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("[push] 攒批推送失败:", msg);
-    logPush("batch", take.map((q) => q.id), text, 0, false, msg, summarizeReasons(take.map((q) => q.reason)));
-    queue.unshift(...take);
-    return 0;
+    try {
+      await sendTelegram(segment.text);
+      const now = new Date().toISOString();
+      // 发送成功后**立刻**落库（同一个事务）：删待发行 + 删认领 + 标记 pushed_at，只针对**本段**的条目。
+      // 崩溃窗口 = 「fetch 返回」到「事务提交」之间，已经压到最小；
+      // 这段窗口里被杀掉，租期到期后同一条会被重新认领再发一次——推送语义是 at-least-once，
+      // 见 docs/deploy.md「推送语义」。
+      tx(() => {
+        for (const q of segmentItems) {
+          run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(q.item.title), q.id);
+        }
+        removePending(segmentIds);
+        logPush("batch", segmentIds, segment.text, segmentItems.length, true, null, summarizeReasons(segmentItems.map((q) => q.reason)));
+      });
+      sentCount += segmentItems.length;
+      broadcastGlobalPushSafely(segmentItems.map((q) => q.item));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const where = segments.length > 1 ? `第 ${index + 1}/${segments.length} 段（${segmentIds.length} 条）` : `${segmentIds.length} 条`;
+      console.error("[push] 攒批推送失败（" + where + "）:", msg);
+      logPush("batch", segmentIds, segment.text, 0, false, msg, summarizeReasons(segmentItems.map((q) => q.reason)));
+      // 失败只影响**本段**：按可重试 / 永久失败分类处理，已成功段落里的条目不会回队、不会重发
+      const permanent = isPermanentTelegramError(err);
+      const retryable = markPendingFailure(segmentIds, err);
+      if (permanent) {
+        console.warn(
+          `[push] ${where} 命中永久失败（4xx 配置性问题，不计 attempts、不再重试，last_error 已记入 push_pending）: ` +
+            segmentIds.join(","),
+        );
+      }
+      const giveUp = segmentItems.filter((q) => !retryable.has(q.id) && !permanent);
+      if (giveUp.length) {
+        console.warn(
+          `[push] ${giveUp.length} 条连续失败 ${MAX_SEND_ATTEMPTS} 次，放弃重试（last_error 已记入 push_pending）: ` +
+            giveUp.map((q) => q.id).join(","),
+        );
+      }
+      // 认领统一由 flushBatchInner 的 finally 释放：失败的下一次 flush 立刻能重试，不必等租期到期
+      queue.unshift(...segmentItems.filter((q) => retryable.has(q.id)));
+    }
   }
+
+  if (sentCount) {
+    console.log("[push] 攒批推送 " + sentCount + " 条" + (segments.length > 1 ? "（分 " + segments.length + " 段）" : ""));
+  }
+  return sentCount;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1169,6 +1599,20 @@ function logPush(
   );
 }
 
+/**
+ * 全站群推投递成功之后的 App 广播：只发给「在线且没有 enabled 个人推送配置」的用户，
+ * 有个人规则的人走 user-push 的那条路，不会被群推再刷一遍。
+ * 投递标记（pushed_at / 待发行）已经写完，广播失败只打日志。
+ */
+function broadcastGlobalPushSafely(items: readonly FreshItem[]): void {
+  if (!items.length) return;
+  try {
+    broadcastGlobalPush(items.map((item) => toPushItemPayload(item)));
+  } catch (err) {
+    console.warn("[push] App 长连接广播失败:", err instanceof Error ? err.message : err);
+  }
+}
+
 export function recentPushLog(limit = 30) {
   return all<{
     id: number;
@@ -1186,12 +1630,16 @@ export function recentPushLog(limit = 30) {
 export function pushStats() {
   const since = new Date(Date.now() - 3_600_000).toISOString();
   const day = new Date(Date.now() - 86_400_000).toISOString();
+  const pending = pushPendingStats();
   return {
     pushedLastHour: pushedLastHour(),
     pushedLast24h:
       get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE pushed_at IS NOT NULL AND pushed_at >= ?", day)?.n ?? 0,
     totalPushed: get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE pushed_at IS NOT NULL")?.n ?? 0,
-    queued: queue.length,
+    // 队列里还能发的条数：不含「已放弃重试」与「永久失败」，那两个单独暴露，否则整批失败会看起来一切正常
+    queued: pending.pending,
+    givenUp: pending.givenUp,
+    permanentlyFailed: pending.permanentlyFailed,
     lastHourLogs: get<{ n: number }>("SELECT COUNT(*) AS n FROM push_log WHERE created_at >= ?", since)?.n ?? 0,
     failures: get<{ n: number }>("SELECT COUNT(*) AS n FROM push_log WHERE ok = 0 AND created_at >= ?", day)?.n ?? 0,
   };
@@ -1235,6 +1683,8 @@ export function previewPush(limit = 6): {
 } {
   const s = getPushSettings();
   const rules = loadActiveBlockRules();
+  // 事件级快照：试算预览扫的是一整批条目，AI 设置只读一次
+  const aiSettings = getAiSettings();
   const subKeywords = all<{ keyword: string }>("SELECT keyword FROM subscriptions").map((r) => r.keyword);
   const lookbackHours = s.maxAgeHours > 0 ? Math.min(s.maxAgeHours, 168) : 168;
   const rows = all<{
@@ -1332,7 +1782,7 @@ published_at: string | null;
       summary: r.summary,
       canonicalId: r.canonical_id,
     };
-    const reject = checkPushFilter({ ...fresh, sourceId: r.source_id }, s);
+    const reject = checkPushFilter({ ...fresh, sourceId: r.source_id }, s, aiSettings);
     if (reject) {
       rejectedBy[reject] = (rejectedBy[reject] ?? 0) + 1;
       continue;
@@ -1341,8 +1791,8 @@ published_at: string | null;
     matched += 1;
     const subHits = matchSubscriptions(fresh, subKeywords);
     const route = hasRoutes ? matchPushRoute(fresh, s.routes) : null;
-    const d = decide(fresh, s, subHits, route);
-    const batchable = canEnterBatch(fresh, s, d);
+    const d = decide(fresh, s, subHits, route, aiSettings);
+    const batchable = canEnterBatch(fresh, s, d, aiSettings);
     if (d.push) instantTotal += 1;
     else if (batchable) batchTotal += 1;
     else {
@@ -1367,7 +1817,7 @@ published_at: string | null;
   return {
     instant,
     batch,
-    queued: queue.length,
+    queued: queueSize(),
     scanned: rows.length,
     matched,
     instantTotal,

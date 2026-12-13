@@ -12,12 +12,14 @@ import {
   ShieldAlert,
   Sparkles,
   Star,
+  ThumbsUp,
   X,
 } from "lucide-react";
 import { KIND_LABEL, OBTAIN_HINT, OBTAIN_LABEL, categoryLabelForKind, expiresLabel, extractBlockCandidates, timeAgo } from "../lib/sources.ts";
 import type { Item } from "../types.ts";
 import { ItemClassificationEditor, type ClassificationPatch } from "./ItemClassificationEditor.tsx";
 import { t } from "../lib/i18n.ts";
+import { CategoryGlyph } from "./CategoryGlyph.tsx";
 import { useNow } from "../lib/clock.ts";
 
 /** 相对时间：订阅共享时钟，只有这一小块每 30 秒重渲染。 */
@@ -175,6 +177,7 @@ export function CompactRow({
   expanded,
   onCopyCode,
   showSummary = false,
+  canLike = false,
 }: {
   item: Item;
   sourceName: (id: string) => string;
@@ -187,6 +190,8 @@ export function CompactRow({
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
   showSummary?: boolean;
+  /** 公开站登录用户、以及自建站（单用户，写 items 全局列）显示点赞；公开站访客不显示 */
+  canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
@@ -198,7 +203,7 @@ export function CompactRow({
   const rawCategoryLabel = categoryLabelForKind(item.category, item.kind);
   const categoryLabel = t(rawCategoryLabel);
   // 「其它 / 其它资讯」是兜底分类，挂在每一行上只会制造噪音
-  const showCategory = rawCategoryLabel !== "其它" && rawCategoryLabel !== "其它资讯";
+  const showCategory = categoryLabel !== t("其它") && categoryLabel !== t("其它资讯");
 
   return (
     <div
@@ -214,6 +219,8 @@ export function CompactRow({
     >
       {/* 未读圆点 + 评分胶囊 */}
       <div className="flex shrink-0 items-center gap-2 pt-0.5 sm:pt-0">
+        {/* 固定符号槽：行高由标题/元信息决定，24px 的符号不会把它撑高 */}
+        <CategoryGlyph category={item.category} kind={item.kind} />
         <span
           className={
             "h-[7px] w-[7px] rounded-full " +
@@ -319,6 +326,17 @@ export function CompactRow({
         </div>
         <div className="row-actions ml-auto flex shrink-0 items-center gap-0.5 sm:ml-1">
           <span className="flex items-center gap-0.5 sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100 sm:focus-within:opacity-100">
+          {canLike && (
+            <button
+              type="button"
+              aria-pressed={item.liked}
+              onClick={() => onPatch(item.id, { liked: !item.liked })}
+              className={"rounded-md p-2 transition-colors sm:p-1.5 " + (item.liked ? "text-accent" : "text-ink-400 hover:bg-ink-100 hover:text-ink-800")}
+              title={item.liked ? t("取消赞") : t("点赞")}
+            >
+              <ThumbsUp size={14} fill={item.liked ? "currentColor" : "none"} />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onQuickBlock(item)}
@@ -399,6 +417,7 @@ export function ItemCard({
   onToggleRelated,
   expanded,
   relatedItems,
+  canLike = false,
 }: {
   item: Item;
   sourceName: (id: string) => string;
@@ -410,14 +429,20 @@ export function ItemCard({
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
   relatedItems?: (Item & { sourceName?: string })[];
+  /** 公开站登录用户、以及自建站（单用户，写 items 全局列）显示点赞；公开站访客不显示 */
+  canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const matched = Array.isArray(item.matched) ? item.matched : [];
   const aiRejected = item.ai?.keep === false;
   const [imgBroken, setImgBroken] = useState(false);
+  // 图片「还没到第一帧」与「图挂了」要分开：前者只是在符号上盖了一层，后者干脆不再渲染 <img>。
+  // 与 App 侧 item_thumb.dart 的 frameBuilder / errorBuilder 同一口径。
+  const [imgReady, setImgReady] = useState(false);
   useEffect(() => {
     setImgBroken(false);
+    setImgReady(false);
   }, [item.image_url]);
   const hasImage = Boolean(item.image_url && !imgBroken);
 
@@ -433,16 +458,26 @@ export function ItemCard({
         (item.read && !selected ? "opacity-75 hover:opacity-100" : "")
       }
     >
-      {hasImage && (
-        <div className="relative aspect-[16/9] w-full overflow-hidden border-b border-ink-100 bg-ink-100">
+      {/* 媒体位固定存在：图片没到第一帧 / 无图 / 图挂了，底下铺的都是同一块类别符号。
+          之前无图整块不渲染（卡片高度跟着「有没有封面」跳），图挂了则剩一块空心灰。
+          符号垫在 <img> 下面：慢图先看到符号，图到了再盖上去 —— 与 App 侧 item_thumb.dart 同口径。 */}
+      <div className="relative aspect-[16/9] w-full overflow-hidden border-b border-ink-100 bg-ink-100">
+        <CategoryGlyph category={item.category} kind={item.kind} className="absolute inset-0 h-full w-full rounded-none" iconSize={34} />
+        {hasImage && (
           <img
             src={item.image_url!}
             alt=""
             loading="lazy"
             referrerPolicy="no-referrer"
+            onLoad={() => setImgReady(true)}
             onError={() => setImgBroken(true)}
-            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+            className={
+              "relative h-full w-full object-cover transition-[transform,opacity] duration-300 group-hover:scale-[1.03] " +
+              (imgReady ? "opacity-100" : "opacity-0")
+            }
           />
+        )}
+        {hasImage && (
           <span
             className={
               "absolute top-2.5 right-2.5 rounded-md px-2 py-0.5 font-mono text-[12px] font-semibold tabular-nums backdrop-blur-sm " +
@@ -451,8 +486,8 @@ export function ItemCard({
           >
             {Math.round(item.score)}
           </span>
-        </div>
-      )}
+        )}
+      </div>
 
       <div className="flex flex-1 flex-col p-4">
         <div className="mb-2 flex items-start justify-between gap-2">
@@ -560,6 +595,20 @@ export function ItemCard({
             >
               <ArrowUpRight size={14} />
             </a>
+            {canLike && (
+              <button
+                type="button"
+                aria-pressed={item.liked}
+                onClick={() => onPatch(item.id, { liked: !item.liked })}
+                className={
+                  "rounded-md p-1.5 hover:bg-ink-100 " +
+                  (item.liked ? "text-accent" : "text-ink-400 hover:text-ink-800")
+                }
+                title={item.liked ? t("取消赞") : t("点赞")}
+              >
+                <ThumbsUp size={14} fill={item.liked ? "currentColor" : "none"} />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onPatch(item.id, { starred: !item.starred })}
@@ -636,6 +685,7 @@ export function ItemDetailDrawer({
   error = null,
   onRetry,
   onClassificationSave,
+  canLike = false,
 }: {
   item: Item;
   sourceName: (id: string) => string;
@@ -651,6 +701,8 @@ export function ItemDetailDrawer({
   error?: string | null;
   onRetry?: () => void;
   onClassificationSave?: (id: number, patch: ClassificationPatch) => Promise<void>;
+  /** 公开站登录用户、以及自建站（单用户，写 items 全局列）显示点赞；公开站访客不显示 */
+  canLike?: boolean;
 }) {
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
@@ -848,6 +900,21 @@ export function ItemDetailDrawer({
                 {item.kind === "news" || item.kind === "info" ? t("查看原文详情") : t("打开原帖领取")} <ArrowUpRight size={14} />
               </a>
               <div className="grid grid-cols-2 gap-2">
+                {canLike && (
+                  <button
+                    type="button"
+                    aria-pressed={item.liked}
+                    onClick={() => onPatch(item.id, { liked: !item.liked })}
+                    className={
+                      "inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border px-3 py-2 text-[13px] transition-colors " +
+                      (item.liked
+                        ? "border-brand-border bg-brand-subtle text-accent"
+                        : "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100")
+                    }
+                  >
+                    <ThumbsUp size={14} fill={item.liked ? "currentColor" : "none"} /> {item.liked ? t("已赞") : t("点赞")}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onPatch(item.id, { starred: !item.starred })}
@@ -883,7 +950,10 @@ export function ItemDetailDrawer({
                     onPatch(item.id, { status: "ignored" });
                     onClose();
                   }}
-                  className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-ink-200 bg-surface px-3 py-2 text-[13px] text-ink-700 transition-colors hover:bg-ink-100"
+                  className={
+                    "inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-ink-200 bg-surface px-3 py-2 text-[13px] text-ink-700 transition-colors hover:bg-ink-100 " +
+                    (canLike ? "col-span-2" : "")
+                  }
                   title={t("单纯不想看，不进屏蔽词")}
                 >
                   <EyeOff size={14} /> {t("关闭")}

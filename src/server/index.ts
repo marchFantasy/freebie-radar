@@ -1,4 +1,5 @@
 import { serve } from "@hono/node-server";
+import { createNodeWebSocket } from "@hono/node-ws";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { existsSync } from "node:fs";
 import { relative, sep } from "node:path";
@@ -18,11 +19,15 @@ import { getRetention, runCleanup } from "./retention.ts";
 import { ensureSources } from "./collectors/index.ts";
 import { releaseFlareSession } from "./flaresolverr.ts";
 import { pushUserDaily, startUserPushScheduler } from "./user-push.ts";
-import { purgeExpiredSessions } from "./auth.ts";
+import { blocklistBackfillNeedsAwait, ensureBlockedItemsBackfill } from "./enrich/blocked-store.ts";
+import { purgeExpiredAppCodes, purgeExpiredSessions } from "./auth.ts";
 import { getBuildInfo } from "./updater.ts";
 import { registerSecurity } from "./security.ts";
 import { reconcileFixedSourceCategories } from "./source-settings.ts";
 import { refreshTitleAliasMap } from "./enrich/alias.ts";
+import { getSiteFeedToken, loginRequiredIgnoredReason, loginWallActive, siteFeedTokenSource } from "./login-wall.ts";
+import { redactLogLine } from "./log-redact.ts";
+import { setCurrentRequest, slowLogConfig, startEventLoopMonitor } from "./slowlog.ts";
 
 migrate();
 ensureSources();
@@ -30,19 +35,39 @@ ensureSources();
 refreshTitleAliasMap();
 const rerouted = reconcileFixedSourceCategories();
 if (rerouted) console.log(`[sources] 固定分类已重整 ${rerouted} 条历史资源（未触发 AI 或推送）`);
-// 上次进程意外退出可能遗留 status='running' 的记录，启动时收口
+// 登录墙：只在 public 站 + 配了登录方式时生效；不生效时说明原因，别让站长配了没反应还找不到原因。
+const loginWallIgnored = loginRequiredIgnoredReason();
+if (loginWallIgnored) console.warn(`[auth] LOGIN_REQUIRED=1 未生效：${loginWallIgnored}`);
+if (loginWallActive()) {
+  // 站点级 Feed Token 在启动时就落库，避免「第一次抓 RSS 时才生成」的时机差异
+  getSiteFeedToken();
+  console.log(`[auth] 登录墙已开启：未登录访客只能看到登录页；/rss.xml 需要站点级 token（来源：${siteFeedTokenSource()}）`);
+}
+if (rerouted) console.log(`[sources] 固定分类已重整 ${rerouted} 条历史资源（未触发 AI 或推送）`);
+// 正则屏蔽命中结果回填：只在「规则指纹变了 / 老库第一次启动」时跑一次（分批，不长时间持锁）。
+// 有一条路径必须等：老库刚迁上来（blocked_items 刚建）时表是空的，这几秒里正则规则会把所有条目放行——
+// 「期间列表沿用表里旧集合」这个理由只在已有集合时成立。所以空表 + 有正则规则时先 await 再 listen；
+// 其余情况（集合还在，只是指纹变了）照旧后台跑完即可，正常启动不额外等。
+const blocklistAwaitAtBoot = blocklistBackfillNeedsAwait();
+const blocklistBackfill = ensureBlockedItemsBackfill()
+  .then((result) => {
+    if (result) console.log(`[blocklist] 回填正则命中 ${result.blocked}/${result.scanned} 条，用时 ${result.tookMs}ms`);
+  })
+  .catch((err) => console.error("[blocklist] 回填失败，沿用旧集合:", err instanceof Error ? err.message : String(err)));
+if (blocklistAwaitAtBoot) await blocklistBackfill;
 run(
   "UPDATE runs SET status = 'failed', finished_at = ?, error = COALESCE(error, '进程重启中断') WHERE status = 'running'",
   new Date().toISOString(),
 );
 const app = new Hono();
+// App 长连接（/api/push/ws）：升级请求由 @hono/node-ws 转交同一个 Hono 应用，
+// 因此 Cookie 解析、登录墙与 personalSuspended 都复用既有中间件与 resolveIdentity。
+const nodeWebSocket = createNodeWebSocket({ app });
 registerSecurity(app);
 // JSON 接口动辄几十 KB，先压缩再发；/api/items?limit=100 从 75KB 降到 ~15KB
 app.use("*", compress());
-app.use("*", logger((message, ...rest) => console.log(
-  message.replace(/\/rss\/u\/[^?\s\u001b]+/g, "/rss/u/[redacted]").replace(/([?&](?:code|state|invite)=)[^&\s\u001b]+/g, "$1[redacted]"),
-  ...rest,
-)));
+// 访问日志含 query：先过一遍脱敏，别让站点级 token / OAuth code 落盘（见 log-redact.ts）
+app.use("*", logger((message, ...rest) => console.log(redactLogLine(message), ...rest)));
 
 app.get("/health", async (c) => {
   const row = getDb().prepare("SELECT 1 AS ok").get() as { ok: number } | undefined;
@@ -58,8 +83,27 @@ app.get("/health", async (c) => {
   });
 });
 
-registerApi(app);
+/**
+ * 排障开关（默认全关，见 slowlog.ts）：
+ *   SLOW_QUERY_MS=200      打印超过 200ms 的语句（prepare / exec 分开记）
+ *   EVENT_LOOP_LAG_MS=1000 定时器迟到 ≥1s 时打印「主线程被占用多少毫秒 + 当时在处理哪个请求」
+ * 两个都关时这里只剩两个数字比较，行为与没有这段代码一致。
+ */
+const slowLog = slowLogConfig();
+if (slowLog.lagThresholdMs > 0) {
+  app.use("/api/*", async (c, next) => {
+    setCurrentRequest(c.req.path);
+    try {
+      await next();
+    } finally {
+      setCurrentRequest(null);
+    }
+  });
+  startEventLoopMonitor();
+  console.warn(`[slowlog] 已开启：慢 SQL ≥${slowLog.slowQueryMs}ms、事件循环阻塞 ≥${slowLog.lagThresholdMs}ms 会打到 stderr`);
+}
 
+registerApi(app, { upgradeWebSocket: nodeWebSocket.upgradeWebSocket });
 // Hono 的 serveStatic 的 root/path 都相对 process.cwd()，传绝对路径会拼出错误路径；
 // 另外带 hash 的 assets 应该长缓存，index.html 必须 no-store，否则发版后用户会拿到旧 HTML 白屏。
 const webDistAbs = fileURLToPath(new URL("../../dist/web", import.meta.url));
@@ -100,9 +144,7 @@ if (existsSync(webDistAbs)) {
 if (config.enableScheduler) {
   // 采集：每个源按自己的 interval_sec 轮询（linux.do 90 秒，RSS 15 分钟，GitHub 6 小时）
   startIntervalScheduler();
-  // 聚类缓存预热：公开列表要命中 40+ 个 (kind,category) 组合，冷启动单次要 4-5 秒。
-  // 延迟 5 秒等采集启动完，再在后台分批建索引，让第一个用户请求就命中缓存。
-  setTimeout(() => { void warmClusterCache(); }, 2_000);
+  // 聚类缓存预热挪到 listen 之前（见文件末尾），这里不再挂后台定时器。
   // 推送：攒批队列按 batchIntervalMin 定时合并发送（静默时段自动跳过）
   startPushScheduler();
   // 云端提示词：配了 PROMPT_URL / PROMPT_EXTRA_URL 才启动
@@ -144,12 +186,32 @@ if (config.enableScheduler) {
   } catch {
     /* ignore */
   }
+  // App 的交接码同样是有寿命的：过期与已核销的一起清掉
+  try {
+    purgeExpiredAppCodes();
+  } catch {
+    /* ignore */
+  }
   setInterval(tickCleanup, 12 * 3600_000);
+}
+
+// 聚类缓存预热：**必须在 listen 之前跑完**。
+// 公开列表要命中 100+ 个 (kind,category) 组合，每个组合要跑一遍 TitleDeduper；
+// 留在后台（以前是 setTimeout 2s）的结果是「第一个用户请求自己触发全量构建」——
+// 生产实测第一击 1.13s、第二击 7.8ms，而且启动日志里看不出预热跑没跑。
+// 启动慢这几百毫秒远好过第一击慢 1.1 秒：容器 healthcheck 有宽限期，等得起。
+try {
+  await warmClusterCache();
+} catch (err) {
+  // 预热失败不影响服务：请求路径会按需构建（只是慢一点）
+  console.warn(`[warm] 聚类缓存预热失败，首个请求会自行构建：${err instanceof Error ? err.message : String(err)}`);
 }
 
 const server = serve({ fetch: app.fetch, port: config.port, hostname: config.host }, (info) => {
   console.log(`[radar] listening on http://${config.host}:${info.port}`);
 });
+// 必须把 ws 的 upgrade 监听挂到同一台 HTTP server 上，否则 /api/push/ws 握手永远停在 101 之前
+nodeWebSocket.injectWebSocket(server);
 if (server instanceof HttpServer) {
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;

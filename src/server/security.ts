@@ -29,6 +29,10 @@ export class WindowLimiter {
     entry.count += 1;
     return 0;
   }
+  /** 测试用：清零所有计数桶，避免用例之间互相触发限流 */
+  resetForTests(): void {
+    this.entries.clear();
+  }
 }
 
 const limiter = new WindowLimiter();
@@ -45,6 +49,19 @@ export function limitUserAction(c: Context, userId: number, action: string, limi
   if (!wait) return null;
   c.header("Retry-After", String(wait));
   return c.json({ error: `操作过于频繁，请 ${wait} 秒后重试`, retryAfter: wait }, 429);
+}
+
+/** 按来源 IP 限流：给还没有登录身份的前置接口用（App 交接码换会话） */
+export function limitClientAction(c: Context, action: string, limit = 5, windowMs = 60_000): Response | null {
+  const wait = limiter.take(`ip:${clientAddress(c)}:${action}`, limit, windowMs);
+  if (!wait) return null;
+  c.header("Retry-After", String(wait));
+  return c.json({ error: `操作过于频繁，请 ${wait} 秒后重试`, retryAfter: wait }, 429);
+}
+
+/** 测试用：限流是进程内内存状态，用例之间必须能清零 */
+export function resetSecurityLimiterForTests(): void {
+  limiter.resetForTests();
 }
 
 const installed = new WeakSet<Hono>();
@@ -130,15 +147,28 @@ export function registerPublicCache(app: Hono): void {
   let revision = "";
   let bytes = 0;
   const paths = new Set(["/api/items", "/api/stats", "/api/sources", "/api/taxonomy", "/api/source-quality"]);
+  // FEED_TIMING=1 时额外打一行 [feed-cache]：命中 / 未命中、是不是被 revision 变化清掉的。
+  // 「#1 346ms、#2 298ms、#3 3.7ms」这种稳定形态只能靠这行区分「缓存没生效」还是「#2 走的是另一条路」。
+  const timingEnabled = Number(process.env.FEED_TIMING ?? 0) > 0;
   app.use("/api/*", async (c, next) => {
     if (c.req.method !== "GET" || !paths.has(c.req.path) || c.req.header("cookie") || c.req.header("authorization")) return next();
     const current = dbRevision();
-    if (current !== revision) { cache.clear(); bytes = 0; revision = current; }
+    const cleared = current !== revision;
+    if (cleared) {
+      if (timingEnabled) console.log(`[feed-cache] clear ${cache.size} entries rev ${revision || "(初始)"} → ${current}`);
+      cache.clear();
+      bytes = 0;
+      revision = current;
+    }
     const url = new URL(c.req.url);
     url.searchParams.sort();
     const key = url.pathname + url.search;
     const hit = cache.get(key);
-    if (hit && hit.until > Date.now() && !c.req.header("cache-control")?.includes("no-cache")) return c.body(hit.body, 200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=10", Vary: "Cookie, Authorization" });
+    if (hit && hit.until > Date.now() && !c.req.header("cache-control")?.includes("no-cache")) {
+      if (timingEnabled) console.log(`[feed-cache] hit ${key} age=${(10_000 - (hit.until - Date.now())) | 0}ms`);
+      return c.body(hit.body, 200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=10", Vary: "Cookie, Authorization" });
+    }
+    if (timingEnabled) console.log(`[feed-cache] miss ${key} cleared=${cleared ? 1 : 0} present=${hit ? 1 : 0} expired=${hit && hit.until <= Date.now() ? 1 : 0}`);
     await next();
     if (c.res.status !== 200 || !c.res.headers.get("content-type")?.includes("application/json")) return;
     const body = await c.res.clone().text();

@@ -1,5 +1,635 @@
 # 变更记录
 
+## v1.11.0 — 2026-12-13
+
+这一版把 App 的图标与文案质量抬上来：Android 启动图标换成项目自己的 logo（传统、圆形、自适应、单色四种形态），i18n 检查从「包含即算覆盖」改成精确判据并第一次接进 CI，漏翻和错 token 的偶发红灯都不再靠人发现。
+
+### 新增
+
+- **Android 启动图标换成项目 logo（#53）**：传统 / 圆形 / 自适应 / 单色四种形态一起按 `docs/logo.svg` 重出，桌面、任务切换器和 Android 13+ 主题图标里都是站点自己的标识；清单补了 `android:roundIcon`，通知小图标也换成 24dp 下仍能看清的剪影版 `ic_stat_radar`（原来那张缩到 24dp 糊成一团）。
+- **界面文案必须走 `t()`，裸字面量默认判漏翻（#58）**：i18n 检查的判据从「包含即算覆盖」换成精确匹配 + TypeScript AST 分类候选——`t()` / `tr()` 参数与 JSX 文本必须命中词条，其余裸字面量只统计不判定；注释掉的词条不再算覆盖，占位符名不同的同句单列为「近似命中」不参与判定。顺带补齐 13 条漏词（ActiveFilters / ExternalProvidersPanel / ItemView / 密码）。
+
+### 修复
+
+- **补齐 App 推送通道的 7 条英文词条（#56）**：推送通道设置页有 7 条文案只有中文，英文界面直接漏出中文；现补齐，README.en 的文档清单也补上 android-assets。
+- **通知小图标的 alpha 检查现在真能让 CI 失败（#55）**：修正 Android 图标文档里透明度归属与判据的三处错误（`strokeAlpha` 属于前景层、不在 monochrome 层；「满版不透明 = alpha 处处为 1」换成实测数字），并新增 `scripts/check-notification-icon.mjs` 与对应 CI 步骤：`setSmallIcon` 指向的图在 mdpi 档不透明像素占比必须低于 60%，违规就让流水线红。
+- **错 token 的测试不再有 1/64 的假失败（#59）**：原写法 `token.slice(0,-1) + 'x'` 在末位恰好是 `x` 时与原值相同（base64url 字母表含 `x`），已两次打红 main 并连带跳过 Docker publish；改成把末位映射到另一个字符，必然不等且长度不变，另加断言把「不同」与「等长」钉住。
+
+### 其他 / 内部改动
+
+- **Android 图标与通知资源规范成文（#54、#55）**：新增 `docs/android-assets.md`，把四种启动图标形态、自适应图层的缩放与留白、通知小图标的尺寸与 alpha 要求写清楚，并接进 VitePress「开发与维护」侧栏与 README 文档表——属于规范文档与 CI 基建，不是新功能。
+- **i18n 检查接进 CI（#57）**：`scripts/i18n-check.mjs` 一直存在但没接到流水线，#56 那种漏词只能靠人肉发现；现在跟在 Build web 之后跑，一行覆盖率加待翻译清单，漏翻直接失败。
+- **新增检查判据设计指南，并修正通知图标示例（#60、#61）**：把「判据要精确、分母要说清、示例要能跑」这类经验写成设计指南，随后修正通知图标示例与分母变化说明两处笔误。同属文档基建。
+
+## v1.10.0 — 2026-12-12
+
+这一版把个人推送补成完整链路：App 能收按自己规则筛出来的条目，也能在「我的 → 提醒」里挑内容、先试算再保存；Web 游客侧的回显与计数改用同一口径，采集的插入线与清理线也对齐了。
+
+> 注：本版 Release 正文的日期沿用发布时的 12-11（标题日期笔误，未重打 tag）
+
+### 新增
+
+- **个人推送新增 app 投递通道（仅服务端）（#50）**：`deliverVia` 多一个 `app`，仍然走
+  既有引擎（静默时段 / 频控 / 去重 / AI 判定 / 路由分流），只是不外发——投递成功后由
+  `broadcastPersonalPush` 推给该用户的 App 长连接。纯 App 用户此前收不到「按自己规则」
+  的通知：`saveUserPushConfig` 硬校验必须有 telegram / webhook 通道，而全站广播只发给
+  `enabled=0` 的在线用户、不看个人规则。app 用户不再要求 token / chat，
+  `GET /api/me/push` 的 `ready` 对 app 恒为真；`activeUsers` 对 0 连接的 app 用户直接跳过
+  （离线零收益，也避免 `user_push_deliveries` 堆 `queued`）。`push-ws.ts` 一行未改：重复
+  投递由 `usersWithEnabledPersonalPush()` 的 `enabled=1` 排除兜住
+- **推送内容设置（形态 / 分类 / 最低分 + 试算 + 复制全站规则）（#52）**：「我的 → 提醒」
+  原来只有一个开关，现在能选内容子集。三个控件对应服务端字段：形态 = `obtainModes`
+  （6 项全露出，至少留一项，全取消只提示不提交）、分类 = `categories`（多选 + 全选 /
+  全不选 + 已选 N/M，空数组文案写明是「不限」而不是「一个都不推」）、最低分 =
+  `instantScore`（0–100 步长 5；`batchScore` 由服务端夹紧，App 里不出现只属于专题路由的
+  `minScore`）。试算走 `GET /api/me/push/preview?limit=12`，标题拆成「即时 N 条 · 攒批 M 条」
+  ——合成一个总数会被读成「马上会收到 N 条」，而攒批有 `batchIntervalMin` 延迟；副行给
+  `matched / scanned`，并写明「按规则命中算，不等于一定推送」与「限时 / 兑换码类条目先经过
+  获取方式判定，不受最低分影响」
+- **「复制全站规则」做成真按钮，回执显式**：只发 `{copyFromGlobal:true}`，不再夹带
+  `deliverVia`——复制与通道无关，带上它就成了「开着推送切通道」。`PATCH /api/me/push`
+  新增回执字段 `adopted`（本次请求真的执行了复制，动作发生即 true，与值是否变化无关）与
+  `rules`（复制后落库的五项实际值，取自 `ruleSetOf(cfg.settings)`，不用请求里的 raw）；
+  文案写明是拷贝不是跟随，全站以后改了不会同步。旧的 `adoptGlobal` 要求「本次请求切到
+  app」且「此前没自定义过筛选口径」，让这个按钮对老用户等于假的——`instantScore=80` 的人
+  点下去什么都不会变；现在只保留「必须在 app 通道」这个前提，删掉随之不再使用的
+  `hasCustomPushRules` 与 `sameRuleSet`。没有任何自动路径会带这个 flag：`src/web` 与
+  `app/lib` 零命中，采集 / 调度 / 日报 / 全站群推零命中。首次开启（规则仍与 defaults 逐项
+  相等）才带它，已经调过阈值的人不替他覆盖
+- **推送通道在开启状态下不能直接切换**：`deliverVia` 与 `enabled` 同时变一律拒绝，回
+  `{ code: "channel_locked" }`，拒绝发生在写库之前、零副作用。换通道只能「关 → 切换 →
+  再开」：App 端 Telegram 正在推时先弹确认，取消则开关回弹、一个请求都不发；每步都有提示，
+  遇到 `channel_locked` 还会替用户把那两步重做一遍
+- **`push_socket` 新增 `notice` 帧**：交给 `AppState.pushNotices`，设置页弹 SnackBar，不当成
+  item、不发系统通知、不跳详情。`item` 与 `notice` 拆成两个独立分支——原来 `item` 的空
+  `case` 贯穿到 `notice` 的 body，`notice` 只要带 `item` 字段就会触发 `onItem`
+
+### 修复
+
+- **游客关闭 / 屏蔽要有回显，「已关闭」计数改取可解析数（#49）**：`lib/guestFilter.ts` 把
+  `filterLocalGuestState` / `guestVisibleTotal` / `closedCount` / `guestIdsParam` /
+  `unresolvedHiddenIds` 收成纯函数，列表与 App 复用同一口径，不再各写一遍过滤表达式。
+  「共 N 条」在游客态扣掉本机已隐藏与被屏蔽词命中的行（行没了数字跟着动），
+  「已关闭 / 已收藏」两个 `?ids=` 视图不叠这层过滤；「已关闭 N」改取
+  `GET /api/items?preset=hidden&ids=…` 的 `total`——服务端只数 `status='active'`、未删除、
+  且通过游客可见性过滤的行，不再用 localStorage 数组长度。关闭 / 恢复 / 屏蔽各给一次
+  toast；本地记录一条都解析不出来时给出说明与「清理失效记录」（只清 `guest.hidden` 里
+  解析不出的 id，收藏 / 已读不动）
+- **「清理失效记录」不再误删有效记录**：抽出 `GUEST_IDS_MAX = 100`，与服务端 `?ids=` 的
+  `slice(0, 100)` 同口径；`staleHiddenIds` 内部先截断再判失效，调用方不可能忘了截。另加
+  门禁：只有「已关闭」列表那次 `?ids=` 请求（`preset === "hidden"`）才允许清理，侧栏
+  `limit=1` 的探针只有 0–1 条，拿它判失效会删光有效记录。改前实测（同一场景：本机 150 条
+  = 前 100 条已失效 + 后 50 条真实有效）提示「已清理 150 条」并把 50 条有效记录一起删掉；
+  改后提示「已清理 100 条」，50 条真实记录一条没少
+- **无图 / 加载失败统一画类别符号**：新增 `lib/categoryIcons.ts`（category → lucide 图标名，
+  纯 `.ts`，测试直接拿 `src/shared/taxonomy.ts` 的 `CATEGORY_KEYS` 逐条比对，26 个分类各有
+  专属图标，pan / course / edu 不许撞车）与 `components/CategoryGlyph.tsx`（淡底 `ink-100` +
+  单色图标，无阴影无渐变，卡片与列表行共用）。卡片媒体位固定渲染 16:9 槽位、符号垫在
+  `<img>` 下面：无图、图没到第一帧、图挂了都是同一个符号，不再出现整块不渲染或空心灰；
+  列表行左侧固定 24px 符号槽，行高与列内字号不变
+- **插入线与清理线对齐（#51）**：`collectors/index.ts` 的 `staleCutoffMs` 以前只看
+  `keptDays`，默认 60/180 时插入线比非 `ai_keep` 条目的删除线（`itemDays=60`）宽 120 天，
+  落在这 120 天里的条目每次都是「清理删掉 → 采集重建」，`first_seen_at` 反复重置、AI 分类
+  重复消耗。改成 `max(min(itemDays, keptDays), 7)`：`min` 与 `retention.ts` 的两条清理计划
+  对齐（非 `ai_keep` 按 `itemDays`、`ai_keep=1` 按 `keptDays`），地板固定 7 天——`itemDays`
+  与 `keptDays` 可配到 1 天，窗口不能跟着塌，也要覆盖一次抓取周期（V2EX 120s 轮询 + RSS
+  分页）。`getRetention()` 改成只调一次，避免两次读之间被 PATCH 拼出「`itemDays` 新值 +
+  `keptDays` 旧值」这种现实中不存在的组合
+
+### 其他 / 内部改动
+
+- 插入线收窄的副作用：历史回填窗口随之变窄且不可逆——现在被判 `drops.stale` 的老条目不会
+  入库，之后再把 `itemDays` 调大也补不回来（上游窗口早已滚过去），上线首日 `drops.stale`
+  可能抬高。丢的只是超出上游窗口的那部分：RSS / HTML 源仍在窗口内的条目下一轮能自己回来，
+  V2EX 只有最新 10 条窗口，滚出去的丢了就是丢了
+- 对齐是条件式的，不是「永远相等」：`min(itemDays, keptDays) ≥ 7` 时插入线与 `itemDays`
+  这条删除线等宽（生产现为 7/30，参数化用例覆盖的 60/180 也如此）；`itemDays < 7` 时地板
+  把插入线托在 7 天，`[itemDays, 7)` 这段仍会「删了又建」，要真不 churn 就得让配置本身 ≥ 7。
+  `ai_keep=1` 的条目按 `keptDays` 活、能进 7~30 天那段是保留语义，不是 bug
+
+## v1.9.0 — 2026-12-11
+
+这一版把手机 App 推到能日常用：LINUX DO / GitHub 登录、自己维持长连接收推送、列表 / 详情 / 我的三屏按设计令牌重做；采集侧则把「空转」查清楚——不是抓不到，是四个出口记成了一个数。
+
+### 新增
+
+- **App 第三方登录（LINUX DO / GitHub）**：登录页三个入口，走系统浏览器完成 OAuth，
+  再由 `radar://auth/callback?code=…` 把 App 叫回来。会话在 httpOnly Cookie 里，不塞进
+  deep link，改用一次性交接码换会话：32 字节随机、库里只存 sha256、2 分钟过期、单次核销
+  靠 `UPDATE … WHERE used_at IS NULL` 的 `changes === 1`，并发重放只有一个能过。交接码
+  再绑 PKCE(S256)（v52 追加 `app_auth_codes.code_challenge`）：别的 App 抢到 deep link
+  也换不出会话，缺 verifier 400、错 verifier 401 且不消耗这个码
+- **App 长连接真推送**：不接 FCM / 极光 / 个推，新增 `GET /api/push/ws`，握手复用
+  `radar_session`，30s 心跳、90s 无任何客户端消息断开、每用户最多 8 条连接。个人推送
+  投递成功后推给该用户所有在线连接；全站群推只发给「在线且没配个人规则」的用户，不会
+  重复收两遍。App 侧用前台服务 + 常驻通知，断线按 1s→60s 抖动退避重连，点通知直接用
+  既有详情页打开
+- **三屏视觉重做**：新增设计令牌 `app/lib/design/tokens.dart`（色板 / 间距 / 圆角 / 字阶），
+  主题改成显式 `ColorScheme`、撤掉 `ColorScheme.fromSeed`——整页发灰发绿就是它。列表改
+  紧凑频道药丸（32 高、选中项自动滚进视口）+ 40 高无描边搜索行 + 两行标题 + 首屏骨架屏；
+  详情改事实卡（获取方式 / 价值 / 评分 / 截止时间）、兑换码块、AI 判定默认收起；深色补
+  14% 同色底与零阴影，1.3×–2.0× 字号都不折行、不裁字
+- **新增「我的」页**：账号 / 阅读 / 提醒 / 站点 / 关于收进独立页面，撤掉 AppBar 上的
+  `PopupMenuButton`；登录、退出、提醒开关、接口地址、关于都从这里进
+
+### 修复
+
+- **V2EX 看起来在空转，其实是假象**：`skipped` 原来把四个出口记成一个数，`existing`
+  （窗口没变、每轮刷新同一批）与真丢数据在监控上一模一样。现在拆成
+  `drops{invalid,existing,stale,unique}` 落 `runs.drops`（v53），`GET /api/runs` 在服务端
+  解析成对象返回，NULL 与坏 JSON 回落 `null`、不因观测字段让接口 500；镜像源重复率从
+  `unique` 就能看出来
+- **linuxdo 的 `published_at` 不需要回填**：3 条对照实测与帖子 `created_at` 秒级一致，
+  全库 308 条里空值 0 条，「抓取时间被当成发布时间」没有发生
+- **登录墙下首屏落到「初始化失败」**：匿名访客的 `/api/taxonomy` 是 401，改为 bootstrap →
+  判登录墙 → 需要才拉词表，登录成功后再带会话补拉
+- **断网退出登录后推送服务留在后台**：`logout()` 把「刷新身份 + 停推送」放进 `finally`，
+  请求失败也停服务、断长连接、回到游客态
+- **通知权限被拒却显示已开启**：权限被拒或服务起不来时 `start()` 返回 false，App 侧把
+  开关置回关闭并落盘
+
+### 其他 / 内部改动
+
+- 迁移：v52（交接码绑 PKCE，追加 `app_auth_codes.code_challenge`）、v53（`runs.drops`）。
+  两条都在启动时自动执行且可重放，不需要手工操作
+- 新依赖只多一个 `@hono/node-ws`：Hono 的 `serve()` 本身没有 WebSocket，它只负责把 upgrade
+  转交给同一个 Hono 应用，鉴权、登录墙与 `personalSuspended` 全部复用既有中间件
+- App 长连接的已知限制：进程被系统杀掉期间收不到；国产 ROM 要手动加电池白名单；Android 15
+  的 dataSync 前台服务有 6 小时 / 24 小时限额；反代与 CDN 的空闲连接要放到 90 秒以上
+- 保留策略的既有缝：插入线是 `max(keptDays, 7)` 天、清理按 `keptDays` 天，`keptDays` 小于 7
+  时（如线上 `itemDays=1` / `keptDays=5`）会有两天重叠带，条目删了又建；默认 60/180 没有这个问题
+
+## v1.8.1 — 2026-12-11
+
+这一版只修一处装错地址的问题：App 的默认接口地址不再指向模拟器别名，正式包装上就连线上站点。
+
+### 修复
+
+- **App 默认接口地址**：`defaultBaseUrl` 从 `http://10.0.2.2:8788` 改为 `https://radar.zichuanlan.top`。
+  `10.0.2.2` 是 Android 模拟器访问宿主机的固定别名，真机上等于一个不存在的内网地址；
+  本地调试改用 `--dart-define=RADAR_BASE_URL=http://10.0.2.2:8788`（模拟器）或
+  `http://<内网IP>:8788`（真机）覆盖，也可在 App 内右上角改
+- **发版包显式传线上地址**：`app-release.yml` 的通用包与按 ABI 拆分两个构建步骤都加
+  `--dart-define=RADAR_BASE_URL=https://radar.zichuanlan.top`，发布包不再依赖代码里的默认值
+
+## v1.8.0 — 2026-12-11
+
+这一版是手机 App：Flutter Android 客户端上线，含列表 / 详情 / 频道 / 搜索 / 登录与个人状态，并打通 release 签名与发版自动出 APK。
+
+### 新增
+
+- **手机端 App 上线**：新增 `app/`（Flutter Android），从 P0 骨架推进到可用版：列表、频道 tab、
+  搜索与筛选、详情、登录，以及收藏 / 已读 / 关闭三个个人动作
+- **列表与频道 tab**：`GET /api/items` 走真实口径（预设、搜索、时间窗、分类、类型、获取方式、
+  最低分、单源、只看免费），下拉刷新 + 触底分页按 `offset` 递增，到底显示「已经到底了 · 共 N 条」；
+  频道 tab 运行时读 `GET /api/taxonomy` 的 `channels`，不硬编码，登录后追加「我的收藏 / 已关闭」
+- **详情与正文渲染**：`GET /api/items/:id`，正文由自写的白名单解析器转成富文本——保留
+  `p` / `h*` / `ul` / `li` / `strong` / `code` / `a` 的层级与样式，丢弃 `script`、`on*` 事件属性
+  与 `javascript:` 链接，不嵌 WebView
+- **登录与个人状态**：`POST /api/auth/password/login`，会话 cookie 存 `flutter_secure_storage`
+  （不落明文口令）；收藏 / 已读 / 关闭走 `PATCH /api/me/items/:id`，列表与详情共享同一份状态。
+  未登录时已读只落本地，收藏与关闭弹登录引导，不静默失败
+- **release 签名**：签名材料按 `app/android/key.properties` → `ANDROID_KEYSTORE_*` 环境变量 →
+  debug 签名回退的顺序取；CI 用 `apksigner` 校验证书必须是 `CN=ZiChuanLan`，不是就判失败
+- **发版自动出 APK**：新增 `app-release.yml`，等 `Release` 成功后构建通用包与 arm64-v8a 分包，
+  挂到同一个 Release 上，文件名形如 `radar-<版本>-universal.apk` / `radar-<版本>-arm64-v8a.apk`
+
+### 修复
+
+- 频道 tab 高亮不跟查询参数走，切频道后 tab 停在旧值
+- 详情页「获取方式」直接显示 `free` 这类 key，不是中文名
+- 改接口地址的弹窗标签仍写着 `baseUrl`
+
+### 其他 / 内部改动
+
+- 打 `v*` tag 仍只重建站点镜像，App 的 APK 由 `app-release.yml` 补到同一个 Release；
+  `workflow_dispatch` 只出 artifact、不碰 Release
+- 装过 debug 签名包的手机会拒绝覆盖安装（`INSTALL_FAILED_UPDATE_INCOMPATIBLE`），需先卸载；
+  keystore 与口令丢失后，已装的 App 无法覆盖升级
+
+## v1.7.1 — 2026-12-09
+
+这一版把 v1.7.0 上线后卡死的问题修掉了：列表请求从 6 秒级降到百毫秒级，并修好首次部署的聚光灯导览。
+
+### 修复
+
+- **列表查询降级**：不带频道预设时按 `(kind, category)` 逐个建聚类池，107 个组合各扫一遍全表，
+  一次请求要扫约 191 万行，把事件循环卡死 5–12 秒、进而触发健康检查失败与看门狗重启。
+  改为谓词可走索引的写法并补 v48 部分索引，生产形状下冷请求 11.1 秒降到 0.49 秒
+- **聚类池按指纹增量失效**：TTL 到期只重建数据真正变过的组合，没变的续期。生产实测
+  跨 TTL 请求从 1.13 秒降到 0.455 秒，`INSERT INTO radar_list_reps` 从慢查询列表里消失
+- **窗口去重改走索引**：`PARTITION BY title_key, 48h 桶` 过去每次请求要对 1.9 万行做两遍
+  外部排序建临时 B 树，改为物化生成列 + 索引后 `EXPLAIN` 无 `USE TEMP B-TREE`
+- **屏蔽词离开读路径**：`scope='all'` 的全局屏蔽规则持久化到 `blocked_keyword_items`，
+  读路径退化为集合排除；per-source 与每个用户自己的规则仍按原逻辑在 SQL 里判定，
+  不合并进共享表（否则会把一个人的偏好广播给所有访客）
+- **启动预热进 listen 之前**：聚类缓存改为 `await` 完成再开始监听并打 `[warm]` 日志，
+  启动后第一击从 1.135 秒降到 0.294 秒
+- **列表列裁剪**：列表只取 `SUBSTR(summary,1,200)`、不取正文与原始字段，主列表 SQL
+  从 210–271ms 降到 200ms 以下；导出与日报正文仍用完整列
+- **`journal_mode` 失败不再静默**：切换 WAL 失败过去被 try/catch 吞掉、静默留在回滚日志模式，
+  现在启动打印并在非 WAL 时记 error；`busy_timeout` 迁移期 20 秒、运行期默认 2 秒
+- **聚光灯导览定位歪、缺设置讲解**：`scrollIntoView` 之后同一 tick 就测量，滚动动画约 450ms
+  里高亮框停在旧坐标（实测 317 帧中 55 帧偏差超过 2px、最大 900px）。改为等滚动结束再测、
+  滚动中持续跟随；窄屏（<640px）过去完全不挖洞且只走 3 步，现在 390×844 走满 8 步；
+  新增「设置与后台」「外观与语言」两步
+
+### 其他 / 内部改动
+
+- v48 迁移：列表路径的部分索引。v49：窗口去重的物化时间桶。v50：屏蔽词命中独立表。
+- `DB_TEMP_STORE` / `DB_CACHE_SIZE_KB` / `DB_MMAP_BYTES` 三个 PRAGMA 可用环境变量覆盖，
+  容器内存吃紧时无需改代码即可回退
+- 新增默认关闭的排障开关 `FEED_TIMING` / `SLOW_QUERY_MS` / `EVENT_LOOP_LAG_MS`
+- `docker-compose.yml` 的 healthcheck `start_period` 由 10s 调到 30s：预热在 `listen` 前
+  同步跑完，迁移加预热约 8–9 秒，10 秒只剩一口气
+
+### 升级提醒
+
+迁移 v48–v50。升级前备份 `data/` 目录。从 v1.7.0 升级到 v1.7.1 是安全的；
+仍不建议从 v1.7.1 降级回 v1.6.0（旧版清理逻辑不认识 `ignored_by` / `deleted_at`，
+会把已软删的条目物理删除），确需回退请「停写 → 恢复升级前备份 → 切回旧镜像」。
+
+## v1.7.0 — 2026-12-09
+
+这一版打通了自建站的点赞 / 收藏 / 标已读 / 不想看四个个人入口，给「按口味重排」加了默认关闭的实验开关，并修掉评审三轮提出的 8 条必改与终轮 1 条。
+
+### 新增
+
+- **自建站四个入口打通**：点赞 / 收藏 / 标已读 / 不想看。生产镜像默认
+  `NODE_ENV=production` 且未配 `ADMIN_TOKEN` 时，这些动作不再 401/403。自建站写入走
+  `/api/self/*`，只落个人列；公开站登录用户走 `/api/me/*`（`user_item_states`）
+- **个性化重排 P1**（实验开关，默认关闭）：收藏 1.0 / 点赞 0.5 / 关闭 −0.5 / 打开原文 0.2，
+  按档取一个，30 天半衰期衰减；分类倍数 0.85~1.15，只在「按分数」视图生效。关掉时列表
+  顺序与改动前逐条一致，无行为用户不受影响
+- **关闭条目改为可恢复**：用户亲手关闭的走软删（`items.deleted_at`），AI 判定的关闭仍
+  物理删除。新增 `items.ignored_by` 记录关闭来源，**来源不明的历史行按人工处理、一律不删**
+- **身份与可见性同源**：日报、统计、归档、导出与默认列表共用一套可见性判据。开登录的
+  自建站，匿名访客不再能写个人状态；`Identity.adminVerified` 区分「凭据认证的站长」与
+  「无密码模式下的隐式管理员」
+- **关闭来源不可被覆盖**：管理写入口与个人通道都只在 `active → ignored` 这一跳写归因，
+  已关闭项再关闭是幂等操作——不再出现「管理员多点一次关闭、AI 判定的条目被复活上线」
+
+### 修复
+
+- 升级后第一次清理会误删历史人工关闭项；已软删记录会被二次硬删
+- v44/v45 结构修复与 `user_version` 不在同一事务，会留下半迁移并被固化成已完成
+- 日报绕开身份与可见性过滤（关注词、归档 ID、旧正文）、统计混入不可见条目并出现负数未读
+- 开登录的自建站写读用了不同身份；AI 关闭项可经个人恢复入口或二次关闭绕过
+
+迁移：v42–v47。v47 是幂等补列的前向出口，覆盖评审期间已升到 v46 的库。**升级前备份
+`data/`**：升到 v46 之后降回旧版不是无损回滚——旧版清理会把已软删记录物理删除，回退必须
+先停写、再从升级前的备份恢复。
+
+## v1.6.0 — 2026-12-08
+
+### 登录体系：三种登录方式、可选登录墙、首次导览
+
+这一版把「谁能看这个站」变成可配置的，并给新部署加了一次性导览。
+
+- **登录墙（`LOGIN_REQUIRED`）**：开启后公开读接口要求登录；站点级 Feed Token
+  （`SITE_FEED_TOKEN`）让 RSS 读者用一处 token 继续订阅。两者都不配时行为与之前
+  完全一致——演示站就停在这个状态，这是预期
+- **本地账号密码登录**：除 linuxdo OAuth 与 GitHub 之外的第三条路。v41 迁移重建
+  `users` 表，新增 `password_hash` 与 `password_updated_at`，并补两条部分唯一索引
+  （`password_hash IS NOT NULL` 时才约束用户名）。同名语义定死为「先设密码者占用」：
+  后设者捕获 UNIQUE 冲突返回 409，原账号不受影响。OAuth 账号后补密码与纯本地账号
+  走同一套查找（`password_hash IS NOT NULL`），大小写不敏感不变。迁移期间关外键检查，
+  老库回拨重跑仍幂等
+- **首次部署导览**：聚光灯式分步导览。空计划不写 `seen`、手动重放优先、计划随首屏
+  生长；登录墙开启时不挡站长入口
+- **访问日志脱敏**：`token` 一类查询参数不再原样写进日志
+
+修复：
+
+- GitHub 登录 `#login-failed`：`viaCurl` 同时发了两个 `accept` 头，GitHub 因此回
+  form-encoded 而不是 JSON（#34）
+- Release workflow 的「生成发版日志」不再中断：认得出 Actions 里的 `owner/repo` 形式
+
+迁移：v41（重建 `users` 表）。升级前备份 `data/`——旧镜像不认新表结构，回滚必须
+同时恢复数据并切回旧镜像。
+
+## v1.5.0 — 2026-12-07
+
+### 加固：AI 出站地址校验补上 DNS pinning，回落路径与请求体收口
+
+第二轮复审列为「非阻断」的几项，这一轮补完：
+
+- **探测与连通测试的 DNS rebinding 缺口**：原来 `validateTarget` 只解析一次就把域名
+  交给 `fetch`，第二次解析完全独立，控制一个「先回公网、后回 127.0.0.1」的域名即可穿过。
+  现在校验返回解析到的地址，并用 undici `Agent` 的 `lookup` 回调把 socket 钉在这个 IP 上
+  （与 `webhook.ts` 同一手法）。注意必须用包内 `undici` 的 `fetch`：与内置 fetch 混用会抛
+  `InvalidArgumentError: invalid onRequestStart method`
+- **404 回落的两个缺口**：回落地址改为 `new URL()` 改 `pathname` 派生（原先是字符串裁后缀，
+  存在「校验的是 A、请求的是 B」的结构性隐患），且回落前**重新过一遍地址校验**；
+  回落请求补齐 `anthropic-version` 与 `x-api-key`——原来只带 `authorization`，
+  严格的兼容网关会因此 400/404
+- **列表封顶下沉进读取循环**：原来是展开完再 `.slice(0, 500)`，4MB 的回复能先造出几万条
+  对象；现在读到 500 条就停（`data` 数组与 `models` 映射两条路径都是）
+- **AI 管理路由的请求体统一收口**：`/api/ai/test`、`/api/ai/backfill`、`/api/ai/reclassify`、
+  `/api/ai/dedup` 复用同一套判定。JSON `null`/字符串/数组一律 400，不再出现
+  「backfill 传 null 直接 500」或「test 传 `"abc"` 静默用库里配置真跑一次真实请求消耗 token」；
+  `/api/ai/models` 要求显式给出目标，空 body 也回 400
+
+测试：新增 8 条、改写 2 条（列表封顶原来只断言「不截断」，与实际相反，现在断言两条路径
+都封到 500；回落断言从「resolver 被调用两次」改成有判别力的写法）——pin 真的把连接钉到
+已核验 IP（探测与回落两条路径各一条，不注入 `fetchImpl`，靠「本地服务收到请求」判定）、
+多地址解析保留全部地址不会只钉第一条、档案往返保留代际与小写并封顶 20 行、
+连通测试拒绝内网且一个请求都不发、Responses `status=incomplete` 判失败、
+Chat 固定 `temperature: 0`。变异验证 8 处（删 `validateTarget`、探测不钉住、
+回落不钉住、回落跳过校验、回落丢 `anthropic-version`、删封顶、`models` 允许空 body、
+`pinnedFetch` 只钉第一条）**全部变红**。
+
+**测试隔离修正**：`tests/model-catalog.test.ts` 里那条档案往返用例原本在 import 之后才设
+`DATABASE_PATH=:memory:`，而 `config.ts` 在模块求值时已读走路径，实际写的是真实
+`data/radar.db`（跑一次就把 `settings.ai` 的 `profile` 清空）。已挪到 `tests/ai-review.test.ts`
+（该文件在 import 前就设好 `:memory:`）。
+
+**已知边界（如实记录）**：审核与语义去重请求用的是**已保存**的 baseUrl，走全局 `fetch`，
+没有走这套地址校验与 pinning。它是管理员显式配置的出站目标（与 `webhook` 同级），
+本轮未改；如果以后要把它也纳入，需同时处理「自建站内网端点」这个合法用法。
+
+另外修了测试在受限沙箱下的误报：`classification-evidence` 与 `security` 各有走
+`spawnSync` 子进程的端到端用例，沙箱禁止带管道的子进程时 `status` 是 `null`
+（`error.code = EPERM`），原来会把环境限制记成业务回归；现在显式 `skip` 并打印原因。
+
+### 新增：Anthropic Messages 协议、模型档案与「获取可用模型」
+
+- 协议类型加第三档 `anthropic`（`POST {baseUrl}/messages`）：系统提示词走顶层 `system`，
+  `max_tokens` 取自模型档案、缺省 4096，鉴权同时发 `x-api-key` 与 `Authorization: Bearer`
+  并带 `anthropic-version`；只取 `content[]` 里的 `type=text` 块，跳过 thinking、
+  redacted_thinking 与工具调用，`stop_reason` 为 `max_tokens`/`refusal` 时判失败
+- `AiSettings` 增加模型档案：上下文窗口、最大输出 token 数、是否支持视觉、思考档位
+  （档位名 → API 参数值），容量接受 `256K` / `1M` 这类十进制简写
+- 新增 `POST /api/ai/models` 与「获取可用模型」按钮：拿表单当前端点/协议/密钥问列表接口，
+  读得出容量就自动填进档案，读不出来回落到手填（OpenAI 兼容 `data` 数组、网关 `models` 映射、
+  Anthropic `/v1/models` 三种格式都认）
+- 新文件：`src/shared/ai-model.ts`（档案与容量读写）、`src/server/enrich/model-catalog.ts`（探测）、
+  `src/web/src/components/AiModelFields.tsx`（档案与选择器界面）
+
+### 修复：第二轮复审发现的密钥外发与破坏性回归
+
+- **`/api/ai/test` 会把已保存的 API Key 发到任意主机**：连通测试与探测都会向表单里
+  可随意填的 `baseUrl` 发请求，而「密钥打码后前端发空串」的回落逻辑会无条件补上库里
+  的 Key。实测只发 `{baseUrl, protocol, model}`、不带 Key，监听器就能收到
+  `authorization` 与 `x-api-key`。现在探测与连通测试共用 `resolveDraftKey`（只在
+  草稿填了 Key 或目标主机与已保存端点一致时才带上），且两者都会过 `assertPublicEndpoint`
+  地址校验
+- **Anthropic 代际默认值与界面/文档相反**：界面显示「不发送 thinking」、文档写「默认
+  none」，代码却 `?? "adaptive"`，4.5 系列选任何档位都会 400。改为默认 `none`
+- **Chat Completions 的 `max_tokens` 会因探测回填而被动带上**：触发条件看的是档案有没有
+  值，而点一次「获取可用模型」就会写入 `max_output_tokens`，于是 o 系列/gpt-5 这类拒收
+  `max_tokens` 的模型会 400。Chat 与 Responses 一律改为「档案填了才发」
+- `budget_tokens` 在 `max_tokens ≤ 1024` 时算出 1024，违反「必须严格小于 max_tokens」；
+  改为此时不发 thinking
+- 补上复审指出的测试缺口：SSRF 六类地址拒绝 + 域名解析到内网 + 非 http(s)/带凭据、
+  成功与回落两条路径的 500 条封顶、默认代际、budget 夹取四个边界、Chat/Responses 的
+  上限按需发送、pause_turn/tool_use。**对应用例做了 9 个变异验证，全部变红**
+- 文档：补记 Anthropic 列表 404 回落、`input_modalities`/`effort.supported_levels`
+  的读取、「留空折半」与实现的偏差、密钥回落范围扩到连通测试
+
+### 修复：验收发现的协议错误与安全口径
+
+- **Anthropic 思考参数原本发的是非法字段**：`thinking: {type:"enabled", effort:"x"}` 里的 `effort`
+  不存在于 Messages API，任何非 off 档位都会 400。改为按模型代际分别发
+  `{type:"adaptive"}+output_config.effort`（4.6+/5.x）或 `{type:"enabled", budget_tokens}`（4.5），
+  并在档案里新增「Anthropic 思考配置代际」让用户声明；`none` 代靠省略字段关闭思考（5.5+ 唯一写法）
+- **探测回填后容量输入框不刷新**：`useState` 初值只在挂载时取一次，导致界面显示旧容量、实际提交新值，
+  且用户轻改一下就把探测结果覆盖回去。改为随档案变化同步的受控输入
+- **错误提示用了不存在的 `text-danger` 类**：主题只有 `alert` 一族，探测失败在视觉上完全不可见；改用 `text-alert`/`bg-alert-subtle`
+- **思考档位会悬空或残留**：换模型后选中的档位可能已不存在（被服务端静默丢弃），`off` 档位还会保留旧写法
+  导致「关掉思考却仍在发参数」；两处都改为强制复位，并用 `disabled` 挡住重复档位
+- **工具/思考块可能被当成结论**：测试 fixture 的诱饵块原来不可能失败，补上真正有判别力的诱饵；
+  同时补 `model_context_window_exceeded`/`pause_turn`/`tool_use` 的失败文案
+- **探测的 SSRF 面**：新增与该仓库 `webhook` 一致的口径——不跟随重定向（否则 `x-api-key` 会被带到第三方）、
+  默认拒绝本机/内网/保留地址（域名解析后再判）、已保存的密钥只在主机相同时才带上
+- **Anthropic 基础地址归一**：`endpointUrl` 与 `discoveryUrl` 共用 `anthropicApiRoot`，
+  修掉「不带 /v1 时探测正常、审核请求 404」的内部矛盾
+- **Anthropic 视觉能力探测不到**：`capabilities.image_input` 是 `{supported}` 对象而非布尔，补上对象分支
+- 档案数值加上下界（防 1e21 与溢出）、档位行数封顶 20 行并改 Set 去重、
+  档位名统一小写；探测列表封顶 500 条；请求体非对象时返回 400 而不是 500
+
+### 运维加固：NGA 源 Cookie 映射、个人推送日志清理、构建信息缓存（采纳 #14，作者 judragon005）
+
+- **NGA 源补上站点映射**：`nga-carpool` / `nga-trade` 与 `nga-deals` 一样映射到 `nga` 站点键。注意这条映射目前
+  **还没有生效路径**：`cookie-store.ts` 的 `siteKeyOfSource()` 只被 `kind = "ingest"` 的采集器与
+  `hasCookieConfiguredForSource()`（同样只作用于 ingest 源）使用，而 NGA 三个源是 `kind = "nga"`，
+  直接读 `getCookieSettings().sites.nga`。映射本身无害，等哪天这些源改走 Cookie 托管采集器或 UI 按映射
+  显示「是否已配 Cookie」才会真正用上
+- **个人推送日志参与保留策略**：`user_push_logs` 按 `pushLogDays`（默认 30 天）清理，它只是「某人什么时候收到过
+  什么」的展示日志，删了不影响推送判断
+- **`user_push_deliveries` 明确不参与清理**（#14 原本要按 `Math.max(pushLogDays, 2)` 天删这张表，采纳时删掉了这条）：
+  它是「这个人推过这条没有」的去重记忆，`user-push.ts` 的候选查询只看 `d.status = 'sent'`、**没有任何时间窗**，
+  行一删记忆就永久消失，同一条福利会重新进候选、再推一遍；而 `pushLogDays` 最小可配 1 天，任何按天数、
+  哪怕先兜到 2 天的窗口都小于去重视野。要清理它，必须先给去重查询加上时间窗，再让清理窗口严格大于该视野。
+  测试里锁住这一点：`cleanupTables()` 不含 `user_push_deliveries`，且 400 天前的 `sent` 行清理后仍在
+- **构建信息 60s 进程级缓存**：`getBuildInfo()` 以前每次请求都跑 `git rev-parse` / `git log`（`/health` 被前端轮询），
+  现在缓存 60 秒，`gitUpdate` / `webhookUpdate` 成功后才主动失效（失败不动缓存）。重启后是新进程、缓存天然为空，
+  `/health` 仍能立刻看到新 commit
+
+### 修复：重建跨进程补算、推送窗口、重建上限反馈、周报热词可见性
+
+- **重建补算覆盖跨进程改动**（S1a）：换表之后除了「本进程写入路径记下的条目」，还会用
+  `items.last_seen_at >= 重建开始时间` 捞回**别的进程**在扫描期间改过的条目——以前只靠进程内存集合，
+  另一个进程（采集）改了已扫过的标题就漏拦
+- **指纹只在补算成功后才写**（S1b）：`markSignature` 从换表事务里挪到补算之后。补算失败/抛错时指纹保持旧值，
+  下次启动会再回填一轮；方向是 fail-safe（多跑一轮重建幂等，指纹写早了则永久停在旧规则）
+- **推送发送成功后立刻落库**（S2）：删待发行、删认领、写 `items.pushed_at` 合并进**一个事务**，
+  崩溃窗口缩到「HTTP 返回 → 事务提交」之间。推送语义是 **at-least-once**，极端崩溃下可能重复一条，
+  见 `docs/deploy.md`「推送语义」
+- **规则保存接口不再静默成功**（S3）：达到 3 轮重建上限时会放弃这一轮，接口现在等结果并返回
+  `blocklistRebuild: { state: "done" | "incomplete" | "failed", … }`，`incomplete` 明确告知
+  「规则已保存，但屏蔽集合重建未完成，将在下次变更/重启时重试」
+- **游客版周报正文不再输出热词段**（S4）：热词是聚合结果，存档里只有词、没有出处条目，
+  无法可靠地按可见性逐词过滤；与其冒泄露某个隐藏条目标题词的风险，不如游客版整段省略。
+  登录用户与自建站仍看到完整热词行，见 `docs/deploy.md`「公开站的日报与周报」
+
+### 修复：重建补算、推送原子认领、周报区间
+
+- **屏蔽重建期间被改写的条目不再丢命中**：重建进行中通过 `syncBlockedForItems` 写入的条目会被记进一个集合，
+  换表之后（含换表后仍继续到达的写入）按**最新内容**补算，最多补 3 轮；否则「已扫过的条目在扫描后被改了标题」
+  会被整表覆盖抹掉
+- **重建循环加轮数上限（3 轮）**：规则被持续修改时不再无限重建，超过上限放弃本轮排队的请求并留一条日志
+- **推送待发行改成原子认领**（迁移 v37 `push_pending_claims(item_id, claimed_at, claimed_by)`）：
+  以前 `claimPending` 只做 SELECT，两个进程能同时读到同一条各发一次；现在用一条
+  `INSERT … SELECT … ON CONFLICT DO UPDATE … RETURNING` 认领，同一时刻只有一个连接能拿到。
+  认领租期 5 分钟，到期可被重新认领（进程崩溃不会永久卡住），发完/失败都会释放认领
+- **游客重拼周报正文用存档的区间与热词**：周报 key 的前一段是周**初**，之前按它反推区间会把
+  11/03–11/09 显示成 10/28–11/03；重拼正文时也不再取响应时刻的实时热词。
+  `runWeekly` 现在把热词随正文一起存进 `payload.hotWords`（老存档没有就干脆不写这一行）
+
+### 修复：终审 4 条阻塞项与日报正文口径
+
+- **事务嵌套改成真 SAVEPOINT**（`db.ts`）：内层 `tx()` 以前只是 `return fn()`，内层抛错时它的写入留在外层，
+  外层若 catch 住继续写，提交后就是「内层的半写也被提交」。现在内层开 `SAVEPOINT`、失败 `ROLLBACK TO` 只回滚内层，
+  外层要么继续（内层确实全撤销），要么整体回滚
+- **屏蔽结果跟着条目生命周期走**：重复采集改标题/摘要、status 在 active/expired 之间翻转都会重算命中；
+  重建改为扫**全部**条目（不再只扫 active），因此条目过期时命中行保留、恢复 active 不会漏拦，恢复接口也会对该条目重判一次
+- **批量改规则不再漏规则**：重建期间再次请求会排队，跑完这一轮后用**最新规则集合**再跑一轮
+  （以前直接复用第一轮的 Promise，502 行连存两条规则只有首条生效）；指纹写入与换表放进同一个事务
+- **推送出队改成从库里认领**（`push_pending`）：不再只信启动时读进内存的那一份，跨进程入库 / 关掉再打开推送后能正常发出
+- **日报正文按游客可见条目重新生成**：`items` 数组过滤了但固化的 `text` 里仍有隐藏分类标题，现在游客版正文按可见条目重拼，
+  登录用户与自建站仍看完整版
+- 勘误：迁移编号修正为 v32（时间索引）/ v33（外部检索源）/ v34（`source_seed_versions`）/ v35（`blocked_items`）/ v36（`push_pending`）；
+  文档里误写的 `sources.seed_hash` 更正为独立表 `source_seed_versions`
+
+### 修复：攒批推送队列落库，重启不丢、超限有日志
+
+- 攒批队列以前是纯内存数组 + `slice(-200)`：**进程重启即丢**（用户收不到已经承诺的推送），
+  超过 200 条静默截断、连一条日志都没有
+- 新增迁移 v36 `push_pending(item_id UNIQUE, source_id, payload, attempts, last_error, created_at)`：
+  入队即落库（`INSERT OR IGNORE`，同一条目天然不重复），启动时 `restorePending()` 把未发送项读回内存队列再排定时器
+- 超限（200 条）改为**丢最旧的并 `console.warn`**，日志写明丢弃条数与原因（攒批窗口内消化不完，可调大 maxPerBatch/maxPerHour）
+- 发送失败累计 `attempts` 并记 `last_error`；达到 8 次后不再回队、也不再恢复（保留行供排查），避免无限重试打爆下游
+- 发送成功才删行；被二次回查/去重挡掉的条目也会删行，不留僵尸
+- `flushBatch` 加并发互斥：定时器与手动「立即发送」不会把同一批发两遍
+
+### 性能：正则屏蔽命中持久化，列表不再实时重算
+
+- 正则规则没法下推成 SQL，以前在列表请求里拉 `status='active'` 全表逐条跑 JS 正则，
+  缓存键是「规则签名 + active 条数 + maxId」——**插入任意一条条目就让缓存失效**，下一次列表请求重算一遍
+  （linux.do 每 90 秒采一次，等于列表周期性付这笔钱）
+- 新增迁移 v35 `blocked_items(item_id PRIMARY KEY → items ON DELETE CASCADE, rule_id, matched_at)`：
+  正则命中预先落表，`buildItemsQuery` 退化为 `id NOT IN (SELECT item_id FROM blocked_items)`，请求里不再有任何 JS 扫描
+- 写入侧：`persist()` 对本次新插入的条目匹配一次（O(条目数 × 规则数)），命中立刻落表——**新条目马上被屏蔽，不靠阈值**
+- 规则侧：屏蔽规则的新增 / 启停 / 删除与预设导入后，后台重建一次（500 行一批、批间让出事件循环），
+  先在内存里算完再整体替换；重建期间旧集合一直可用，失败时原样保留（不会变成「空集合＝全放行」）
+- 回填：`settings.blocklist_regex_backfill` 记规则指纹，老库首次启动跑一次，重复启动零操作
+- 关键词规则不动，继续走原来的 SQL `NOT LIKE` 下推
+
+### 运维：清理 `runs` 与 `external_cache`
+
+- 数据保留策略新增两项：**采集运行记录（`runs`）默认 30 天**、**外部检索缓存（`external_cache`）默认 7 天**。
+  前者以前完全没清过——50+ 源 × 90s~1h 间隔，一天几千行、一年百万行；后者是 6 小时 TTL 的加速层，长期留着只是长表
+- 两项都可按天配置（运维页「数据保留」里新增两个输入框，`/api/retention` 的 `runDays` / `cacheDays`）
+- 这两张表按 rowid **分片删除**（每片 500 行，单次清理最多 500 片）：避免一条 `DELETE` 锁住写锁太久，
+  采集进程的 `busy_timeout=20s` 不会被顶穿；剩余部分下次清理继续
+- `external_cache` 的语义已确认：`readCache()` 只认 6 小时内的行，更旧的本来就当没有（会重新外呼一次），
+  所以删旧行不会出错，7 天保留期远大于 TTL
+
+### 性能：RSS 不再读正文，规则统计单次遍历
+
+- `/rss.xml`、`/api/rss`、`/rss/u/<token>.xml` 的查询不再 `SELECT content`：description 一直只用 summary，
+  整篇正文（最多 12KB/条 × 200 条）被白读，还被喂进 ETag 的 SHA-256。
+  **ETag 会因此一次性变化，所有订阅者会全量重拉一次**——这是可接受的一次性代价，XML 内容除 ETag 外完全不变
+  （`describe()` 只用 category/kind/price/score/expires/codes/ai/summary，有回归测试锁着）。
+  副作用是好的：以后只改正文不再让 ETag 抖动，订阅者不会为了一条正文快照整份重拉
+- `GET /api/block-rules`：原来把「每条规则的命中数」和「合计挡掉多少条」分两遍跑（R×I × 2，matcher 也编译两次），
+  现在合并成一遍——每个条目只拼一次文本、每条规则只编译一次匹配器，两处统计在同一次匹配里累加
+- 上面这份统计按 `dbRevision()` 缓存：规则/条目/状态任何写入都会让 revision 变化，因此不会显示旧数据；
+  没有写入时重复打开面板不再重算。没用「固定 30 秒 TTL」——TTL 窗口里可能返回过期命中数
+
+### 性能：分类审计改快照读取，重判改分批续跑
+
+- `GET /api/admin/classification` 不再同步跑全量重算（6000 行 × `SUBSTR(content,12000)` 的同步循环会把单线程
+  事件循环占满，同机所有请求一起排队——这是「切页卡 10 秒」最像的根因）。现在只读 `settings.classification_audit`
+  快照，外加 `auditState`（ok / stale / missing，24 小时过期）与后台任务进度
+- 新增 `POST /api/admin/classification/audit`：后台按批（500 行）扫描，批间 `setImmediate` 让出事件循环，
+  完成后写入快照（含耗时、批数与扫描条数）；已在跑时返回 409，不重复计算
+- `reclassifyStoredItems` 改游标分批：`afterId` + `batchSize`，返回 `hasMore` / `nextAfterId`；
+  去掉 `LIMIT 6000` 硬上限（6000 条以后的重判不到）与调用方的跨全表长事务，改为**每批一个事务**
+- `tx()` / `txImmediate()` 改为可重入：内层复用外层事务（以前嵌套会直接报
+  `cannot start a transaction within a transaction`）
+- 面板：没有快照显示「尚未审计」，审计中显示已扫描条数并轮询，过期标「快照已过期（约 N 小时前）」；
+  「修正历史误分」按游标自动续跑到没有剩余
+
+### 修复：采集源升级不再覆盖管理员改名
+
+- `ensureSources()` 的冲突更新不再写 `name`：管理员在面板上改的名字不会被下一次采集（≤90s）静默改回。
+  `kind` 仍按 `SEEDS` 同步（面板没有编辑入口，是种子所有权字段），`enabled` 仍不覆盖
+- 新增迁移 v34：`source_seed_versions(source_id, hash, updated_at)` 记住「上次套用的是哪一版种子」（`kind + config + intervalSec` 的指纹）。
+  种子变了才覆盖 `config` / `interval_sec`；种子没变就不动管理员的调整。
+  老库（表里没有这一行）首轮只回填指纹、不改配置
+- 那 9 条精确字符串匹配的老库补丁保留并标注 `deprecated`：只服务「迁移前配置仍是某版旧默认值」的库，
+  新增/修改默认配置请直接改 `SEEDS`
+- `seed_hash` 是内部账本，`/api/sources` 不返回
+
+### 修复：频道配置损坏时向管理员显示具体错误
+
+- `getChannelsSnapshot()` 在坏 JSON / 校验失败时除了回退出厂频道，还带回具体原因（`error`）；
+  以前只 `warn` 到服务端日志，管理员看到 tab 变回出厂只能猜「配置丢了」
+- `/api/taxonomy` 新增 `channelsError`：**仅管理员**能拿到具体校验错误（如「分类「xxx」不存在」），
+  普通用户与未登录访客恒为 `null`，静默按出厂频道运行——公开响应不透露内部配置细节
+- 站点设置「内容频道」面板顶部显示红字说明当前是出厂回退，并给「恢复出厂」入口（两步确认，与页头一致）
+- 版本号语义不变：配置坏了仍按存储里的 rev 返回，停在旧版本的页面写配置照样 409，不会把坏数据冲掉
+
+### 修复（合规）：游客隐藏分类在 RSS / 日报 / 详情 / 热点 / 相关来源被绕过
+
+- 抽共享口径 `guestHiddenClause(scope)`：公开站未登录访客看不到 `GUEST_HIDDEN_CATEGORIES`（默认 pan/course，
+  版权敏感）。以前这条规则只写在列表查询里，`/rss.xml`、`/api/digests/:date`、`/api/items/:id`、`/api/hot`、
+  `/api/items/:id/related` 五条公开通道全部绕开它——条目 id 自增可枚举，等于隐藏分类的内容能从后门整份拉走
+- `/rss.xml`、`/api/rss`：公开站按游客口径取数（含 `status='active'`）；自建站行为不变
+- `/api/digests/:date`：补 `status='active'` 与隐藏分类过滤，`count` 改为实际返回条数；
+  游客的 payload 用列表字段（本页不渲染正文，详情走 `/api/items/:id`）
+- `/api/items/:id`：游客请求**隐藏分类**的条目返回 404；其它分类的详情照旧返回正文全文
+  （正文是公开站的产品功能，不在这次收紧范围），登录用户与自建站不变
+- `/api/hot`：热点聚合按调用方口径在 SQL 层剔除隐藏分类（热词、分类分布、热点新闻一起干净），
+  并把隐藏口径拼进缓存 bucket key——否则游客的过滤结果会被发给登录用户
+- `/api/items/:id/related`：`self` 与 `members` 两条路径都过游客口径（隐藏分类返回空列表、游客只看 `active`），
+  游客只拿列表字段（不带正文）；登录用户与自建站行为不变
+- 日报/周报**生成期**就按公开视图口径生成（`digestHiddenCategories`）：`pickDaily`、`pickWeekly` 与周报热词
+  一起剔除隐藏分类，不再依赖响应时过滤——否则正文/热词会把网盘条目标题固化进去
+- 个人 token 源（`/rss/u/<token>.xml`）按**账号**口径，不用游客口径：`GUEST_HIDDEN_CATEGORIES` 只拦未登录访客，
+  与登录态 `/api/items` 的可见范围一致
+- 回归测试：`tests/security.test.ts`（public 模式五条通道一致 + 游客详情仍可读正文 + 相关来源不带正文 +
+  日报生成期口径 + 个人源账号口径 + 热点缓存不串）、`tests/routes-and-collect.test.ts`（selfhost 行为不变）
+
+### 新增：频道（主页顶部大类）可在「站点设置」里自定义
+
+- 频道从编译期常量升级为运行时数据：`shared/channels.ts` 是唯一来源（出厂频道 + 校验 + 口径推导），
+  `server/channels.ts` 读写 `settings` 的 `channels` 行；新增 `PUT /api/channels` 与
+  `POST /api/channels/reset`，`GET /api/taxonomy` 增加 `channels`（运行时，含 `visible:false`）
+  与 `defaultChannels`（出厂快照）
+- 站点设置新增「内容频道」面板：改标签、收录/排除分类、顺序、显隐与栏目名口径（`category` / `news`），
+  可新建（最多 12 个）、可两步确认恢复出厂；保存失败保留草稿
+- 查询口径不再硬编码：`channelQueryDefaults` 从分类集合推导——出厂且未改分类的频道逐字节沿用旧参数；
+  改过分类的出厂频道保留形态/时效但按新集合重算正向 `category`；自建频道默认「未过期 + 隐藏审核拒绝 + 正向分类」
+- tab 文案改从运行时频道读（不再有 App.tsx 里那份第三份 label 表），出厂标签保持原样，图标仍按 key 查表
+- 推送规则的「套用频道」改用 `categoriesForPreset`（= `categories − exclude`），与主页口径一致：真福利从
+  17 项收窄到 15 项（不再放行 lottery/opensource），频道按钮文字随 tab 改为「开源项目」「黑五/好价」。
+  已保存的推送分类不会被改写，只有点「套用频道」才会换成新集合
+- RSS 弹层里的频道示例地址改用第一个可见频道，不再硬编码 `verified`
+- 隐藏频道只是 UI 不提供 tab：`?preset=` 直连 API/RSS 仍可用；删掉频道后旧链接按「未知 preset」= 全部收录打开
+- `settings` 里的频道配置损坏（坏 JSON / 校验不过）时读路径回退出厂频道并告警一次，站点不 500
+- 测试：新增 `tests/channels.test.ts`（校验规则逐条、出厂口径字面量锁定、条目/统计/RSS 同口径、整份拒绝不部分写入）
+
+### 修复：频道配置的首屏取数、空交集筛选与并发保存
+
+- 首屏取数与地址栏同步都等「频道配置成功返回 + 地址栏已按运行时频道重读」之后才进行，期间的列表位置是加载占位：
+  配置没回来就把 `?preset=` 发给服务端，已删除的 preset 会被当成「未知 preset」（不注入任何口径＝全站流，
+  过期/判拒条目可见），改过分类的频道还会因为客户端旧默认值先报一次空；配置加载失败时前台与面板都只读并给「重新加载」
+- 显式 `category` 不再被前端静默丢弃：不在当前频道集合里的合法分类会保留在筛选与地址栏里，由「交集为空 = 命中 0 条」
+  表达「这个筛选在该频道没有结果」，而不是显示成「没筛选」
+- 频道配置加版本号（`channelsVersion` / 写入时的 `version`）：两个页面各改一行再各自保存时，后提交的那份返回 409 并提示
+  重新加载，不会整份覆盖前一份；缺版本号是 400。保存成功后前端直接采纳服务端归一化后的结果，不再保留本地草稿
+- 频道面板的「有未保存的修改」按 trim 后的标签比较，只改首尾空格不再算改动
+- `/api/taxonomy` 取不到时不再白屏：前台退到固定视图（「全部收录」等不需要频道配置的视图）继续可看，频道 tab 收起来
+  （不冒用出厂频道）、地址栏原样保留、面板仍只读，前台与面板都给「重新加载」
+- 重新取到频道配置后先按新配置校验地址栏里的 `preset` 再放行取数：另一个页面删了频道、本页重试成功时，
+  旧 preset 会被归一化到新的可见频道，而不是被服务端当成「未知 preset」（＝全站流）
+- 恢复出厂也推进版本号（写回出厂频道 +1，不再删记录归零）：否则重置后再保存会让版本回退，另一个还停在旧版本
+  的页面又能覆盖新配置
+- 保存频道配置不再清掉当前筛选：被移出频道的合法分类（如 AI 频道叠加 `cloud`）继续留在地址栏与请求里，
+- 保存频道配置不再清掉当前筛选：被移出频道的合法分类（如 AI 频道叠加 `cloud`）继续留在地址栏与请求里，
+  命中 0 条而不是被悄悄改成「没筛选」
+- 降级态（`/api/taxonomy` 失败）的筛选条与提示按**实际视图**显示：形态/方式/时间不再沿用原频道的
+  「真福利 / 7天内 / 白嫖+条件」，标题写明「正在显示「全部收录」· 频道配置加载失败，暂时只列出固定视图」
+- 频道 `preset` 永远写进地址栏（不再「等于第一个可见频道就省略」）：省略的语义会随频道顺序变化，
+  切一次 tab 或改一次频道顺序就可能指向别的频道
+- 409 后的强制重载先进 `loading` 再取配置：否则地址栏重读会用旧配置把「已同步」标回去，白跑一轮旧口径请求、
+  新配置到达后反而不重读
+- 当前频道被删除/隐藏时的自动回落只改 `preset`，不再顺手清掉用户选的分类/时间/形态
+- 列表请求的时间窗口锚点（`since`）在进入页面时固定一次、手动刷新才推进：请求串不再每次渲染都变，
+  避免回包持续触发新一轮请求
+- 返回键回放不再「写反」：配置未就绪时 preset 只做待定（不按出厂频道判定用户自建频道不存在），
+  就绪后才校验；已删除的旧 key 不会被原样发给服务端退化成全站流
+- 不带 `preset` 的首页按**运行时**第一个可见频道取（把「实物福利」拖到首位后首页就跟它走），
+  写进地址栏的值与请求口径一致
+- 空 `category=` 不再放宽成「不过滤」：按频道口径处理，列表 / RSS / 导出三处一致，AI-only 频道不会混入 `cloud`
+
+### 维护：i18n 覆盖率补齐
+
+- 新增英文分片 `lib/i18n/en/channels.ts`；顺带补上 5 条历史遗漏词条，`pnpm i18n:check` 从 99.6% 回到 100%
+- `[i18n]` 的开发期告警文案改成英文（日志不是 UI 文案，不需要词条）
 
 ## 2026-12-06 · v1.4.0
 

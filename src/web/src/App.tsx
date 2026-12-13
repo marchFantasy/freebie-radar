@@ -50,7 +50,7 @@ import { ActiveFilters, type FilterKey } from "./components/ActiveFilters.tsx";
 import { SourcePanel } from "./components/SourcePanel.tsx";
 import { ADMIN_AUTH_EVENT, getToken } from "./lib/auth.ts";
 import { t } from "./lib/i18n.ts";
-import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedPolicyLabels, readFeedState, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
+import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedItemsUrl, feedPolicyLabels, feedStateReady, filtersAfterPresetSwitch, inheritedFilterLabels, personalizeQueryFlag, personalStateAvailable, personalStateWritePath, presetAfterSave, readFeedState, requestPreset, resyncPreset, shouldResyncUrl, tabChannels, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
 import { configurationBase, configurationScope, readSearchState, readTab, readWorkspaceScope, searchUrl, tabUrl, type Tab, type WorkspaceScope } from "./lib/navigation.ts";
 import {
   guestAddBlock,
@@ -60,13 +60,21 @@ import {
   importGuestToAccount,
   selectGuestItems,
   readGuest,
+  writeGuest,
   useBootstrap,
   type GuestState,
 } from "./lib/session.ts";
+import { closedCount, guestIdsParam, guestVisibleTotal, staleHiddenIds } from "./lib/guestFilter.ts";
 import { AuthModal } from "./components/AuthModal.tsx";
+import { shouldShowLoginWall } from "./lib/loginWall.ts";
 import { WelcomeModal } from "./components/WelcomeModal.tsx";
+import { LoginWall } from "./components/LoginWall.tsx";
+import { AccountPanel } from "./components/AccountPanel.tsx";
 import { RssModal } from "./components/RssModal.tsx";
-import { KIND_LABEL, KIND_ORDER, OBTAIN_HINT, OBTAIN_LABEL, SOURCE_GROUPS, categoriesForPreset, categoryLabelForPreset, channelExcluded, formatInterval, groupOfSource } from "./lib/sources.ts";
+import { TourOverlay } from "./components/TourOverlay.tsx";
+import { applyTourStart, shouldAutoStartTour, tourCloseOutcome, tourSeen, tourSeenKey, tourSteps, type TourCloseReason } from "./lib/tour.ts";
+import { anyVisibleTourTarget } from "./lib/tourDom.ts";
+import { DEFAULT_CHANNELS, FIXED_VIEW_KEYS, KIND_LABEL, KIND_ORDER, OBTAIN_HINT, OBTAIN_LABEL, SOURCE_GROUPS, categoriesForPreset, categoryLabelForPreset, formatInterval, groupOfSource, visibleChannels, type ChannelConfig, type ChannelLoadStatus } from "./lib/sources.ts";
 
 // 管理区 / 次要 Tab 的大面板按需加载：首屏只发资源流真正要用的代码
 const DigestPanel = lazy(async () => ({ default: (await import("./components/DigestPanel.tsx")).DigestPanel }));
@@ -77,6 +85,19 @@ const AiPanel = lazy(async () => ({ default: (await import("./components/AiPanel
 const OpsPanel = lazy(async () => ({ default: (await import("./components/OpsPanel.tsx")).OpsPanel }));
 const SiteAdminPanel = lazy(async () => ({ default: (await import("./components/SiteAdminPanel.tsx")).SiteAdminPanel }));
 const UserPushPanel = lazy(async () => ({ default: (await import("./components/UserPushPanel.tsx")).UserPushPanel }));
+const ChannelsPanel = lazy(async () => ({ default: (await import("./components/ChannelsPanel.tsx")).ChannelsPanel }));
+
+/** 自动开始导览：等首屏出现第一个可见的 [data-tour]，最多等这么久 */
+const TOUR_TARGET_WAIT_MS = 3000;
+
+/** 隐私模式下连 window.localStorage 都取不到：返回 null，由 tourSeen 按「已看过」处理 */
+function readTourStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 import type {
   BlockPreset,
   BlockRule,
@@ -124,7 +145,6 @@ const SOURCE_LABEL: Record<string, string> = {
 let SOURCE_NAMES: Record<string, string> = { ...SOURCE_LABEL };
 const sourceName = (id: string) => SOURCE_NAMES[id] ?? SOURCE_LABEL[id] ?? id;
 
-
 function useApi<T>(url: string | null, scope = ""): { data: T | null; loading: boolean; error: string | null; reload: () => void; update: (updater: (current: T | null) => T | null) => void } {
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(Boolean(url));
@@ -171,6 +191,47 @@ function useApi<T>(url: string | null, scope = ""): { data: T | null; loading: b
   return { data: url && loadedKey === key ? data : null, loading: Boolean(url) && (loading || loadedKey !== key), error: url && loadedKey === key ? error : null, reload, update };
 }
 
+type ChannelsPayload = { channels: ChannelConfig[]; defaultChannels: ChannelConfig[] | null; version: number; error: string | null };
+
+/**
+ * 读运行时频道配置。HTTP 失败、结构不对、被 abort 都返回 null：
+ * 调用方据此进入 error 态并禁用编辑，而不是拿出厂频道冒充运行时配置。
+ */
+async function fetchChannels(signal?: AbortSignal): Promise<ChannelsPayload | null> {
+  try {
+    const response = await fetch("/api/taxonomy", { signal, headers: { accept: "application/json" }, cache: "no-cache" });
+    if (!response.ok) return null;
+    const data = (await response.json()) as { channels?: ChannelConfig[]; defaultChannels?: ChannelConfig[]; channelsVersion?: number; channelsError?: string | null };
+    if (!Array.isArray(data.channels) || data.channels.length === 0) return null;
+    return {
+      channels: data.channels,
+      defaultChannels: Array.isArray(data.defaultChannels) && data.defaultChannels.length ? data.defaultChannels : null,
+      version: typeof data.channelsVersion === "number" ? data.channelsVersion : 0,
+      // 只有管理员会拿到这个串；普通用户/游客拿到 null，界面按出厂频道静默渲染
+      error: typeof data.channelsError === "string" && data.channelsError ? data.channelsError : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 取配置的超时：卡住的请求必须能落到 error（`loading` 是死路的话前台会永远转圈，只有整页刷新能救）。 */
+const CHANNELS_TIMEOUT_MS = 8000;
+
+/** 带超时的取配置；超时/失败/被 abort 一律返回 null，由调用方落到 error 态并给重试入口。 */
+async function fetchChannelsBounded(signal?: AbortSignal): Promise<ChannelsPayload | null> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), CHANNELS_TIMEOUT_MS);
+  const relay = () => ac.abort();
+  signal?.addEventListener("abort", relay, { once: true });
+  try {
+    return await fetchChannels(ac.signal);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", relay);
+  }
+}
+
 function Toast({ message }: { message: string | null }) {
   if (!message) return null;
   return (
@@ -183,16 +244,26 @@ function Toast({ message }: { message: string | null }) {
 
 type Preset = { key: string; label: string; icon: typeof Sparkles };
 
-const PRIMARY_CHANNELS: Preset[] = [
-  { key: "verified", label: t("真福利"), icon: Sparkles },
-  { key: "offline", label: t("实物福利"), icon: MapPin },
-  { key: "news", label: t("重要新闻"), icon: Newspaper },
-  { key: "opensource", label: t("开源项目"), icon: Code },
-  { key: "deal", label: t("黑五/好价"), icon: Flame },
-  { key: "info", label: t("行业资讯"), icon: TrendingUp },
-  { key: "pan", label: t("网盘/网课"), icon: FolderOpen },
-];
+/**
+ * 频道图标：图标是组件，没法跟着频道配置存进 settings，所以这里按 key 查表。
+ * 自定义频道（key 不在表里）用通用网格图标。
+ */
+const CHANNEL_ICONS: Record<string, typeof Sparkles> = {
+  verified: Sparkles,
+  free: AlignJustify,
+  offline: MapPin,
+  news: Newspaper,
+  opensource: Code,
+  deal: Flame,
+  info: TrendingUp,
+  pan: FolderOpen,
+};
 
+function iconFor(key: string): typeof Sparkles {
+  // 不能写成 `CHANNEL_ICONS[key] ?? 兜底`：key 是站点可配置的，`constructor`/`toString` 这类原型属性
+  // 会取到 Object.prototype 上的函数，返回的就不是图标组件，React 渲染会直接抛错。
+  return Object.hasOwn(CHANNEL_ICONS, key) ? CHANNEL_ICONS[key]! : LayoutGrid;
+}
 
 const SECONDARY_VIEWS: Preset[] = [
   { key: "codes", label: t("含兑换码"), icon: Zap },
@@ -203,9 +274,6 @@ const SECONDARY_VIEWS: Preset[] = [
   // 待复核：AI 判成福利但证据里没有可领取对象，公开站看不到，只有管理员能处理
   { key: "review", label: t("待复核"), icon: Flag },
 ];
-
-const PRESETS: Preset[] = [...PRIMARY_CHANNELS, ...SECONDARY_VIEWS];
-
 
 // 主仓库地址：顶栏 GitHub 图标跳这里
 const REPO_URL = "https://github.com/ZiChuanLan/freebie-radar";
@@ -223,7 +291,22 @@ const ADMIN_ENTRIES = [
 
 export function App() {
   const [tab, setTab] = useState<Tab>(() => readTab(typeof location === "undefined" ? "" : location.hash));
-  const [initialFeed] = useState(() => readFeedState(typeof location === "undefined" ? "" : location.search));
+  // 首屏读取不解析未知 preset：频道配置回来之前，自定义频道不能被回落成第一个可见频道，
+  // 否则回落值会写进 state 与地址栏，刷新后就永久丢了（见下方 feedReady 的整份重读）。
+  const [initialFeed] = useState(() => readFeedState(typeof location === "undefined" ? "" : location.search, DEFAULT_CHANNELS, { resolveUnknownPreset: false }));
+  // 频道配置（站点设置里可改标签/收录分类/顺序/显隐）：运行时数据，拿不到之前不进就绪态
+  const [channels, setChannels] = useState<ChannelConfig[]>(DEFAULT_CHANNELS);
+  const [defaultChannels, setDefaultChannels] = useState<ChannelConfig[]>(DEFAULT_CHANNELS);
+  const [channelsVersion, setChannelsVersion] = useState(0);
+  /** 存储里的频道配置坏了的具体原因（仅管理员可见，见 /api/taxonomy 的 channelsError）。 */
+  const [channelsConfigError, setChannelsConfigError] = useState<string | null>(null);
+  const [channelsStatus, setChannelsStatus] = useState<ChannelLoadStatus>("loading");
+  const [channelsNonce, setChannelsNonce] = useState(0);
+  /** 地址栏是否已按运行时频道重读过：取数与写地址栏都要等它，见 feedStateReady。 */
+  const [feedSynced, setFeedSynced] = useState(false);
+  /** `since` 的锚点：进入页面固定一次，手动刷新时才更新（见 buildFeedQuery / S5）。 */
+  const [feedAnchor, setFeedAnchor] = useState(() => Date.now());
+  const feedReady = feedStateReady(channelsStatus, feedSynced);
   const [workspaceScope, setWorkspaceScope] = useState<WorkspaceScope>(() => getToken() ? "site" : readWorkspaceScope(typeof location === "undefined" ? "" : location.search));
   const [detail, setDetail] = useState<Item | null>(null);
   const [quickBlock, setQuickBlock] = useState<Item | null>(null);
@@ -277,6 +360,55 @@ export function App() {
   // 管理凭据一生效就落到全站作用范围：管理区里的订阅/屏蔽词/推送都是站级写入
   useEffect(() => { if (adminAuthed) setWorkspaceScope("site"); }, [adminAuthed]);
 
+  const applyChannels = useCallback((data: ChannelsPayload) => {
+    setChannels(data.channels);
+    if (data.defaultChannels) setDefaultChannels(data.defaultChannels);
+    setChannelsVersion(data.version);
+    setChannelsConfigError(data.error);
+    setChannelsStatus("ready");
+  }, []);
+
+  /**
+   * 运行时频道来自 /api/taxonomy（公开只读）。拿不到就不进就绪态：
+   * 拿出厂频道冒充运行时配置会让列表按错误口径取数，面板保存还会把服务端配置整份覆盖。
+   */
+  useEffect(() => {
+    const ac = new AbortController();
+    // 每次（重新）取配置都要作废地址栏那份校验结果：R3 —— 另一个页面可能已经删了这个频道，
+    // 旧的 preset 必须在新配置到手后重新归一化，不能沿用上次的「已校验」标记直接放行。
+    setFeedSynced(false);
+    setChannelsStatus("loading");
+    void fetchChannelsBounded(ac.signal).then((data) => {
+      if (ac.signal.aborted) return;
+      if (!data) { setChannelsStatus("error"); return; }
+      applyChannels(data);
+    });
+    return () => ac.abort();
+  }, [channelsNonce, applyChannels]);
+
+  const retryChannels = useCallback(() => setChannelsNonce((n) => n + 1), []);
+
+  /**
+   * 面板的「重新加载」与保存冲突（409）都走这里：无条件重读服务端配置。
+   * 必须**先**进 loading 态：留在 ready 时，地址栏重读 effect 会拿旧配置当场把 `feedSynced` 置回 true，
+   * 于是又基于旧配置发一轮请求，等新配置到达时反而不再重读（S3）。
+   */
+  const reloadChannels = useCallback(async (): Promise<{ channels: ChannelConfig[]; version: number } | null> => {
+    setFeedSynced(false);
+    setChannelsStatus("loading");
+    const data = await fetchChannelsBounded();
+    if (!data) { setChannelsStatus("error"); return null; }
+    applyChannels(data);
+    return { channels: data.channels, version: data.version };
+  }, [applyChannels]);
+
+  // 可见频道 = 顶部 tab。label 走 t()，所以出厂标签会跟随界面语言；自定义标签原样显示
+  const channelTabs = useMemo<Preset[]>(
+    // 配置加载失败时不给频道 tab（不冒用出厂频道），只留固定视图
+    () => visibleChannels(tabChannels(channelsStatus, channels)).map((ch) => ({ key: ch.key, label: t(ch.label), icon: iconFor(ch.key) })),
+    [channelsStatus, channels],
+  );
+
   const boot = useBootstrap();
   const bootData = boot.data;
   useEffect(() => { boot.reload(); }, [adminAuthed, boot.reload]);
@@ -286,6 +418,8 @@ export function App() {
     return () => window.removeEventListener(ADMIN_AUTH_EVENT, expire);
   }, []);
   const me = bootData?.user ?? null;
+  // 空态里只有「频道名」需要查表，和侧栏的次要视图共用同一份清单
+  const presets = useMemo<Preset[]>(() => [...channelTabs, ...SECONDARY_VIEWS], [channelTabs]);
   useEffect(() => {
     const nav = mobileNavRef.current;
     if (!nav || window.matchMedia("(min-width: 1024px)").matches) return;
@@ -296,15 +430,45 @@ export function App() {
     else if (item.right > bounds.right) nav.scrollLeft += item.right - bounds.right;
   }, [tab, me?.id, adminReady]);
   const isPublicSite = bootData?.siteMode === "public";
+  // 登录墙分两层判断，别合并成一个布尔：
+  // · wallMode = 数据闸门。登录墙生效期间一个数据请求都不发（连管理入口页后面的列表也不发）。
+  // · wallScreen = 首屏短路。默认连工作台都不渲染，唯一例外是当前就在管理入口（#admin）——
+  //   那是 ADMIN_TOKEN 的地盘，不该被成员登录墙挡住。判定拆到 lib/loginWall.ts，便于测试。
+  const wallMode = Boolean(bootData?.loginRequired && !me && !bootData.isAdmin);
+  const wallScreen = shouldShowLoginWall({
+    loginRequired: Boolean(bootData?.loginRequired),
+    // 已用 ADMIN_TOKEN 通过管理校验的身份也算「进来了」：服务端同样按 isAdmin 放行
+    signedIn: Boolean(me) || Boolean(bootData?.isAdmin),
+    adminEntry: tab === "admin",
+  });
+  // 公开站对游客隐藏的分类（/api/site/bootstrap 下发）：空态说明不再硬编码 preset === "pan"
+  const guestHidden = bootData?.guestHiddenCategories ?? [];
   const [authOpen, setAuthOpen] = useState(false);
   const [authHash, setAuthHash] = useState<string | null>(null);
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [firstVisitNotice, setFirstVisitNotice] = useState(false);
   const [rssOpen, setRssOpen] = useState(false);
+  /** 首次部署的聚光灯导览（独立于入站公告，见 lib/tour.ts） */
+  const [tourOpen, setTourOpen] = useState(false);
+  /**
+   * 「这次会话里打开后判定为空计划」的内存标记（不写 localStorage）：只挡自动开始，
+   * 后台「查看导览」手动重放会把它清掉。用 ref 是因为它只影响后续判定，不需要触发渲染。
+   */
+  const tourSuppressedRef = useRef(false);
   const [guest, setGuest] = useState<GuestState>(() => readGuest());
 
   // 公开站未登录时，个人状态全部落 localStorage；登录后用 /api/me/* 云同步
   const guestMode = isPublicSite && !me;
+  // 点赞与个性化重排共用同一份可用性判定（见 lib/feedQuery.ts）：
+  // 公开站要求登录，自建站未配密码时恒可用（个人状态就存在 items 全局列上）；
+  // 自建站**配了 ADMIN_TOKEN 但还没解锁**时 /api/self 会 401，此时置灰并给提示，
+  // 而不是让按钮亮着、点了必然失败（审查 R3-P2-4）。
+  // 开了登录的自建站上，匿名访客的个人状态「写了也读不回」（服务端 401，见 routes.ts 的 /api/self 分支），
+  // 所以同样置灰 —— 写和读必须是同一个身份（审查必改第 6 条）。
+  const adminGateActive = !isPublicSite && Boolean(bootData?.adminConfigured) && !adminReady && !me;
+  const personalStateReady = personalStateAvailable(isPublicSite, Boolean(me), adminGateActive, Boolean(bootData?.loginEnabled));
+  const canLike = personalStateReady;
+  const canPersonalize = personalStateReady;
   const syncGuest = useCallback(() => setGuest(readGuest()), []);
 
   // 入站公告按版本提示，不阻断首次浏览；完整说明由用户主动打开。
@@ -317,6 +481,65 @@ export function App() {
       setFirstVisitNotice(true);
     }
   }, [bootData?.onboarding?.enabled, bootData?.onboarding?.version]);
+
+  /**
+   * 首次部署自动开始聚光灯导览（独立的 seen 键，版本自增后所有人重看一次）。
+   * 公开站开了登录墙时不自动开始：访客只看得到登录页，频道/筛选这些目标根本不存在。
+   */
+  /**
+   * 首次部署自动开始聚光灯导览（独立的 seen 键，版本自增后所有人重看一次）。
+   *
+   * 判定顺序：手动重放 > 会话抑制 > 自动开始（见 lib/tour.ts 的 shouldAutoStartTour / applyTourStart）。
+   * 打开时机不再是固定 900ms，而是「等首屏出现第一个看得见的 [data-tour]」，最多等 3 秒：
+   * 固定延时在慢机器上会量到空页面，那时 TourOverlay 会把这次判成「没有目标」，反而更糟。
+   */
+  useEffect(() => {
+    const ob = bootData?.onboarding;
+    if (!bootData || !ob) return;
+    const seen = tourSeen(readTourStorage(), ob.tourVersion ?? 1);
+    const shouldStart = shouldAutoStartTour({
+      // 老数据没有这个字段 = 默认开启（与后端默认值一致）
+      tourEnabled: ob.tourEnabled !== false,
+      siteMode: bootData.siteMode,
+      // loginRequired 由登录墙那支改动引入（SITE_MODE=public + LOGIN_REQUIRED）。这里按可选字段读，
+      // 没合入时等于「没有登录墙」，行为就是现在的公开站；合并后可以直接换成 bootData.loginRequired。
+      loginRequired: Boolean((bootData as { loginRequired?: boolean }).loginRequired),
+      seen,
+      suppressed: tourSuppressedRef.current,
+    });
+    if (!shouldStart) return;
+
+    let cancelled = false;
+    let raf = 0;
+    const startedAt = performance.now();
+    const tick = () => {
+      if (cancelled) return;
+      const ready = anyVisibleTourTarget();
+      if (ready || performance.now() - startedAt > TOUR_TARGET_WAIT_MS) {
+        const next = applyTourStart(tourSuppressedRef.current, "auto");
+        if (next.open) setTourOpen(true);
+        return;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [bootData]);
+
+  // 后台「查看导览」按钮触发：同一次会话里手动重放，不写 seen，并清掉会话抑制
+  useEffect(() => {
+    const start = () => {
+      const next = applyTourStart(tourSuppressedRef.current, "manual");
+      tourSuppressedRef.current = next.suppressed;
+      if (next.open) setTourOpen(true);
+    };
+    window.addEventListener("radar-start-tour", start);
+    return () => window.removeEventListener("radar-start-tour", start);
+  }, []);
+
 
   // OAuth 回跳带 #invite-required / #login-* 时自动开登录弹窗并显示对应错误
   useEffect(() => {
@@ -339,6 +562,25 @@ export function App() {
       }
     }
   }, [bootData?.onboarding]);
+
+  const closeTour = useCallback((reason: TourCloseReason) => {
+    setTourOpen(false);
+    const outcome = tourCloseOutcome(reason);
+    if (outcome.suppressSession) {
+      // 空计划：用户根本没看到导览，不能记 seen（否则以后再也不弹），只在本会话里抑制
+      tourSuppressedRef.current = true;
+    }
+    if (!outcome.seen) return;
+    const ob = bootData?.onboarding;
+    if (!ob) return;
+    try {
+      localStorage.setItem(tourSeenKey(ob.tourVersion ?? 1), "1");
+    } catch {
+      /* 隐私模式下写不进去，本次会话内不再自动重开即可 */
+    }
+  }, [bootData?.onboarding]);
+
+  const tourStepList = useMemo(() => tourSteps({ loggedIn: Boolean(me), admin: adminReady }), [adminReady, me]);
 
   const logout = useCallback(async () => {
     try {
@@ -376,6 +618,18 @@ export function App() {
     setShowRowSummary((current) => {
       const next = !current;
       try { localStorage.setItem("radar_row_summary", String(next)); } catch { /* optional preference */ }
+      return next;
+    });
+  };
+  // P1 个性化排序（实验）：开关只存本机。是否真的发 personal=1 由 personalStateAvailable 决定
+  // （公开站要求登录；自建站恒可用，个人状态存在 items 全局列上）。
+  const [personalSort, setPersonalSort] = useState(() => {
+    try { return localStorage.getItem("radar_personal_sort") === "true"; } catch { return false; }
+  });
+  const togglePersonalSort = () => {
+    setPersonalSort((current) => {
+      const next = !current;
+      try { localStorage.setItem("radar_personal_sort", String(next)); } catch { /* optional preference */ }
       return next;
     });
   };
@@ -474,25 +728,46 @@ export function App() {
   const feedState = useMemo<FeedState>(() => ({
     preset, search: debounced, source, categories, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly,
   }), [preset, debounced, source, categories, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly]);
-  const query = useMemo(() => buildFeedQuery(feedState), [feedState]);
+  // 请求口径：配置加载失败时把频道 preset 降到「全部收录」（固定视图不需要频道配置）。
+  // state 与地址栏仍保留原 preset，配置恢复后再校验，见 requestPreset。
+  const requestFeed = useMemo<FeedState>(() => {
+    const next = requestPreset(channelsStatus, feedState.preset);
+    return next === feedState.preset ? feedState : { ...feedState, preset: next };
+  }, [channelsStatus, feedState]);
+  // 时间锚点：`since` 只在进入页面 / 手动刷新时取一次，不跟着渲染时刻变（S5）。
+  // 否则每次渲染查询串都不同，useApi 会一直被「新 URL」触发重发。
+  const query = useMemo(() => buildFeedQuery(requestFeed, feedAnchor, channels), [requestFeed, feedAnchor, channels]);
   const statsQuery = useMemo(() => buildStatsQuery(query), [query]);
   const policyLabels = useMemo(() => feedPolicyLabels(query), [query]);
   useEffect(() => {
     const frame = requestAnimationFrame(syncChannelScroll);
     window.addEventListener("resize", syncChannelScroll);
     return () => { cancelAnimationFrame(frame); window.removeEventListener("resize", syncChannelScroll); };
-  }, [tab, preset, syncChannelScroll]);
+  }, [tab, preset, channelTabs.length, syncChannelScroll]);
 
-  const switchPreset = useCallback((nextKey: string) => {
+  /**
+   * 把候选频道 key 归一到「当前可见频道」：热点页等入口硬编码的 key 可能在站点设置里被隐藏或删除，
+   * 落在一个不存在的 preset 上时服务端既不注入默认值也不注入排除，列表会退化成全站流（含过期、
+   * 已判拒条目），顶部还没有任何 tab 高亮。隐藏/删除后回落到第一个可见频道。
+   */
+  const resolveChannelKey = useCallback((candidate: string) => {
+    const visible = visibleChannels(channels).map((ch) => ch.key);
+    if (visible.includes(candidate)) return candidate;
+    if ((FIXED_VIEW_KEYS as readonly string[]).includes(candidate)) return candidate;
+    return visible[0] ?? "all";
+  }, [channels]);
+  /**
+   * 切频道 / 切视图。用户点 tab 时顺带把「随频道变化」的筛选复位成默认值；
+   * `keepFilters` 给自动回落用（当前频道被删/隐藏）：那条路径只该改 preset，不能动用户的筛选（S4）。
+   */
+  const switchPreset = useCallback((nextKey: string, options: { keepFilters?: boolean } = {}) => {
+    const next = filtersAfterPresetSwitch(feedState, nextKey, channels, options.keepFilters);
     setPreset(nextKey);
-    setKindFilter("auto");
-    setObtain("auto");
-    setPriceCap("auto");
-    setCategories((cur) => {
-      const allowed = new Set(categoriesForPreset(nextKey));
-      return cur.filter((c) => allowed.has(c));
-    });
-  }, []);
+    if (next.kindFilter !== undefined) setKindFilter(next.kindFilter);
+    if (next.obtain !== undefined) setObtain(next.obtain);
+    if (next.priceCap !== undefined) setPriceCap(next.priceCap);
+    if (next.categories !== undefined) setCategories(next.categories);
+  }, [feedState, channels]);
 
   const activeFilterCount = countAdditionalFilters(feedState);
 
@@ -523,10 +798,29 @@ export function App() {
     else if (key === "unread") setUnreadOnly(false);
   }, []);
   const identityScope = `${me?.id ?? "guest"}:${adminReady}`;
-  const stats = useApi<Stats>(statsQuery ? `/api/stats?${statsQuery}` : "/api/stats", identityScope);
+  // 频道配置没回来之前不取数：未知/过期的 preset 交给服务端会退化成全站流，见 feedStateReady。
+    const stats = useApi<Stats>(feedReady && !wallMode ? (statsQuery ? `/api/stats?${statsQuery}` : "/api/stats") : null, identityScope);
+  // 游客态「已关闭 / 已收藏」两个固定视图由服务端按 ids 返回：ids 的截断口径收在 lib/guestFilter.ts，
+  // 与下面「已关闭 N」那次探针请求共用同一批 id，否则计数和列表用的不是同一批数据。
   const guestIds = guestMode && (preset === "starred" || preset === "hidden")
-    ? `&ids=${(preset === "starred" ? guest.starred : guest.hidden).slice(0, 100).join(",") || "0"}` : "";
-  const items = useApi<{ total: number; items: Item[] }>(`/api/items?${query}${guestIds}`, identityScope);
+    ? `&ids=${guestIdsParam(preset === "starred" ? guest.starred : guest.hidden)}` : "";
+  // 用请求口径（降级时是固定视图）而不是 state 里的频道 preset
+  // 用请求口径（降级时是固定视图）而不是 state 里的频道 preset；query 是 memo 化的，
+  // 不能在这里重新 buildFeedQuery —— 那会让 since 每次渲染都变、请求串持续触发重发（S5）。
+  // 两边合并：上游的登录墙门禁（feedReady && !wallMode）+ 本分支的可用性判定（canPersonalize）。
+  // canPersonalize 在公开站等价于 Boolean(me)，自建站恒为真 —— 否则自建站永远不发 personal=1。
+  const items = useApi<{ total: number; items: Item[] }>(feedItemsUrl(feedReady && !wallMode, query, guestIds + personalizeQueryFlag(sort, personalSort, canPersonalize)), identityScope);
+  // 「已关闭 N」与列表同源：游客态单独问一次 hidden 视图的 total —— 服务端只数 status='active'、
+  // 未删除、且通过游客可见性过滤的行，而 localStorage 里的 id 是历史累积（含已下线 / 已删除的）。
+  // 正在看「已关闭」时直接用列表那次请求（同一个 URL），不重复发。
+  const closedProbe = useApi<{ total: number; items: Item[] }>(
+    guestMode && guest.hidden.length > 0 && preset !== "hidden"
+      ? `/api/items?preset=hidden&limit=1&ids=${guestIdsParam(guest.hidden)}`
+      : null,
+    identityScope,
+  );
+  const closedResolved = preset === "hidden" ? items.data : closedProbe.data;
+  const closedTotal = closedCount({ localIds: guest.hidden, resolvedTotal: closedResolved?.total ?? null });
   // A workspace is explicit; administrator authentication never replaces personal settings.
   const effectiveScope = configurationScope(workspaceScope, isPublicSite, Boolean(me));
   const rulesBase = bootData ? configurationBase(workspaceScope, isPublicSite, Boolean(me), adminReady) : null;
@@ -534,7 +828,7 @@ export function App() {
   const canConfigure = Boolean(rulesBase);
   const configScopeKey = identityScope + ":" + effectiveScope;
   const subs = useApi<{ subscriptions: Subscription[] }>(rulesBase ? rulesBase + "/subscriptions" : null, configScopeKey);
-  const sources = useApi<{ sources: Source[] }>("/api/sources", identityScope);
+    const sources = useApi<{ sources: Source[] }>(wallMode ? null : "/api/sources", identityScope);
   const runs = useApi<{ runs: Run[] }>(adminReady ? "/api/runs?limit=40" : null);
   const blockRules = useApi<{ rules: BlockRule[]; totalBlocked: number; presets: BlockPreset[] }>(
     rulesBase ? rulesBase + "/block-rules" : null,
@@ -591,22 +885,41 @@ export function App() {
 
   useEffect(() => {
     const restore = () => {
-      const next = readFeedState(location.search);
+      // 配置未就绪（loading / error）时只做「待定」：不按出厂频道判断 preset 是否存在——
+      // 用户的自建频道这时还没认出来，回落会把它当成不存在。
+      // 就绪后必须校验：已删除的旧 key 原样发给服务端，只会被当成「未知 preset」退化成全站流。
+      const next = readFeedState(location.search, channels, { resolveUnknownPreset: channelsStatus === "ready" });
       setTab(readTab(location.hash)); setWorkspaceScope(readWorkspaceScope(location.search));
       applyFeedState(next);
       closeOverlays();
     };
     window.addEventListener("popstate", restore); window.addEventListener("hashchange", restore);
     return () => { window.removeEventListener("popstate", restore); window.removeEventListener("hashchange", restore); };
-  }, [closeOverlays, applyFeedState]);
+  }, [closeOverlays, applyFeedState, channels, channelsStatus]);
+
+  // 频道配置到达（含 409 后的重载、失败后的重试）后，先把 preset 归一化，再放开取数与地址栏同步（feedReady）。
+  // 归一化规则见 resyncPreset：首页按运行时第一个可见频道，显式/手动选过的只校验是否还存在。
+  // 这里**只**动 preset：首屏那次读取本来就来自 URL；而重试/重载期间用户可能已经改过分类/搜索/时间，
+  // 用 URL 整份覆盖会把这段时间的改动吞掉（地址栏在 ready+synced 之前是不写的）。
+  useEffect(() => {
+    if (!shouldResyncUrl(channelsStatus, feedSynced)) return;
+    const requested = new URLSearchParams(location.search).get("preset");
+    // 加载期间 tab 仍按出厂配置渲染，用户可能已经点过一个频道：那也算显式选择，不能被「首页默认」覆盖。
+    const nextPreset = resyncPreset(preset, requested, channels, preset !== initialFeed.preset);
+    if (nextPreset !== preset) setPreset(nextPreset);
+    setFeedSynced(true);
+  }, [channelsStatus, channels, feedSynced, preset, initialFeed.preset]);
 
   useEffect(() => {
+    // 只在真正拿到运行时配置、并且地址栏已按它重读之后才回写地址栏：
+    // 配置未回来时同步会把回落 preset 写进 URL；加载失败时 URL 原样保留（R1），等重试成功再校验。
+    if (channelsStatus !== "ready" || !feedSynced) return;
     const p = new URLSearchParams(writeFeedSearch(location.search, feedState));
     if (workspaceScope === "site") p.set("workspace", "site"); else p.delete("workspace");
     const search = p.toString();
     const url = tabUrl(location.pathname, search ? "?" + search : "", tab);
     if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url);
-  }, [feedState, tab, workspaceScope]);
+  }, [feedState, tab, workspaceScope, channelsStatus, feedSynced]);
   const detailId = detail?.id;
   useEffect(() => {
     if (!detailId) return;
@@ -629,6 +942,10 @@ export function App() {
       if (guestMode) {
         guestPatch(id, body as { starred?: boolean; read?: boolean; status?: string });
         syncGuest();
+        // 关闭只在 localStorage 里生效：列表行会立刻消失，但如果没有一句话，
+        // 用户只会看到「点完像没反应」（冒烟验收第 1 条）。恢复同理，给一条反向提示。
+        if (body.status === "ignored") notify(t("已关闭，可在「已关闭」里找回"));
+        else if (body.status === "active") notify(t("已恢复到列表"));
         if (detail && detail.id === id) {
           const next = readGuest();
           setDetail({
@@ -639,7 +956,20 @@ export function App() {
         }
         return;
       }
-      const url = isPublicSite ? `/api/me/items/${id}` : `/api/items/${id}`;
+      // 自建站配了 ADMIN_TOKEN 且还没解锁：/api/self 必回 401。直接给一句能执行的提示，
+      // 而不是让用户点完看到一条「个人状态写入口需要管理密码」的原始报错（审查 R3-P2-4）。
+      if (adminGateActive) {
+        notify(t("个人功能需要解锁管理区后才能使用（本站在自建模式下配置了管理员密码）"));
+        return;
+      }
+      // 必改第 6 条：开了登录的自建站上匿名访客不是站长本人 —— 服务端会 401，读侧也会清零。
+      // 这里先拦一句（而不是发出一次注定失败的请求），提示必须能执行：登录或关掉登录开关。
+      if (!personalStateReady) {
+        notify(t("本站已开启登录：请先登录再使用个人功能"));
+        return;
+      }
+      // 写入落点必须与「读」一致，规则收在 lib/feedQuery.ts 里以便测试。
+      const url = personalStateWritePath(Boolean(me)).item(id);
       const res = await fetch(url, {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -652,12 +982,16 @@ export function App() {
       }
       items.reload();
       stats.reload();
+      // 每日精选页是**另一份数据源**（GET /api/digests/:date），与列表互不联动：
+      // 不在这里一起刷，日报页点完赞图标永远不变，用户会以为没点上（P1-7）。
+      // 只有当前在日报页时才真的发请求（用户不在该 tab 时 url 为 null，reload 只会推高 nonce）。
+      if (tab === "digest") digestDetail.reload();
       if (detail && detail.id === id) {
         const next = await fetch(`/api/items/${id}`).then((r) => r.json());
         setDetail((current) => current?.id === id ? next as Item : current);
       }
     },
-    [items, stats, detail, guestMode, isPublicSite, syncGuest, notify, bootData],
+    [items, stats, detail, guestMode, me, syncGuest, notify, bootData, digestDetail, tab, adminGateActive, personalStateReady],
   );
 
   const addRule = useCallback(
@@ -666,7 +1000,7 @@ export function App() {
       if (guestMode) {
         guestAddBlock(pattern);
         syncGuest();
-        notify(t("已在本机屏蔽「{pattern}」", { pattern }));
+        notify(t("已屏蔽，命中这条的条目不再显示"));
         items.reload();
         return;
       }
@@ -728,6 +1062,8 @@ export function App() {
   );
 
   const refreshAll = useCallback(() => {
+    // 手动刷新是「明确的时间边界」：把 since 锚点推到现在，之后同一筛选下的请求串才会变一次
+    setFeedAnchor(Date.now());
     items.reload();
     stats.reload();
     sources.reload();
@@ -746,7 +1082,17 @@ export function App() {
       notify(t("已在本机把 {n} 条标为已读", { n: unreadIds.length }));
       return;
     }
-    const res = await fetch(isPublicSite ? "/api/me/items/batch" : "/api/items/batch", {
+    if (adminGateActive) {
+      notify(t("个人功能需要解锁管理区后才能使用（本站在自建模式下配置了管理员密码）"));
+      return;
+    }
+    // 同 patch：开了登录的自建站上匿名访客的个人状态写不进也读不回（必改第 6 条）。
+    if (!personalStateReady) {
+      notify(t("本站已开启登录：请先登录再使用个人功能"));
+      return;
+    }
+    // 同 patch：有登录态写个人状态表，没登录的自建站写 items 全局列。
+    const res = await fetch(personalStateWritePath(Boolean(me)).batch, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ids: unreadIds, action: "read" }),
@@ -755,10 +1101,33 @@ export function App() {
     notify(t("已将本页 {n} 条标为已读", { n: unreadIds.length }));
     items.reload();
     stats.reload();
-  }, [items, stats, notify, guestMode, isPublicSite, syncGuest, guest, preset, unreadOnly]);
+  }, [items, stats, notify, guestMode, me, syncGuest, guest, preset, unreadOnly, adminGateActive, personalStateReady]);
 
 // 访客本地隐藏 / 收藏 / 已读与本地屏蔽词在客户端生效；登录用户由服务端按 user_item_states 过滤
-  const visible = guestMode ? selectGuestItems(items.data?.items ?? [], guest, preset, unreadOnly) : items.data?.items ?? [];
+  const loadedItems = items.data?.items ?? [];
+  const visible = guestMode ? selectGuestItems(loadedItems, guest, preset, unreadOnly) : loadedItems;
+  /**
+   * 「共 N 条」在游客态必须和过滤后的行数同源：服务端的 total 里还包含本机已隐藏 / 被屏蔽词
+   * 命中的条目（它不知道这台浏览器的选择），原样显示就会「行没了、数字没动」（冒烟第 1 条）。
+   */
+  const feedTotal = guestMode
+    ? guestVisibleTotal({ total: items.data?.total ?? 0, loaded: loadedItems.length, visible: visible.length })
+    : items.data?.total ?? 0;
+  /** 「清理失效记录」只清掉 guest.hidden 里服务端解析不出来的 id，收藏 / 已读一概不动。 */
+  const pruneClosed = useCallback(() => {
+    // 只按「已关闭」列表那次请求判失效：它按 ?ids= 问了本地前 GUEST_IDS_MAX 条，
+    // 返回的 items 就是这批的解析结果。侧栏那个 limit=1 的探针只有 0–1 条，
+    // 拿它当解析结果会让没问过的记录全被判成失效 —— 直接不做。
+    if (preset !== "hidden" || !closedResolved) return;
+    // staleHiddenIds 内部先 slice(0, GUEST_IDS_MAX) 再判：第 101 条起没被问过，不能算失效。
+    const stale = staleHiddenIds({ local: guest.hidden, resolved: (closedResolved.items ?? []).map((item) => item.id) });
+    if (!stale.length) return;
+    const next = readGuest();
+    next.hidden = next.hidden.filter((id) => !stale.includes(id));
+    writeGuest(next);
+    syncGuest();
+    notify(t("已清理 {n} 条失效记录", { n: stale.length }));
+  }, [closedResolved, guest.hidden, notify, preset, syncGuest]);
   const currentIndex = detail ? visible.findIndex((i) => i.id === detail.id) : -1;
 
   const enabledSources = (sources.data?.sources ?? []).filter((s) => s.enabled || showAllSources);
@@ -789,7 +1158,9 @@ export function App() {
 
   const handleTab = (key: Tab, feedPatch: Partial<FeedState> = {}) => {
     const nextFeed = { ...feedState, search: search.trim(), ...feedPatch };
-    const p = new URLSearchParams(writeFeedSearch(location.search, nextFeed));
+    // 切 tab 时把当前 feed 状态写回地址栏：preset 始终显式写入（见 writeFeedSearch），
+    // 所以切到「今日热点」再回来不会丢频道；还没就绪时只切 hash，不动 feed 参数。
+    const p = new URLSearchParams(feedReady ? writeFeedSearch(location.search, nextFeed) : location.search);
     const targetScope = key === "admin" ? "site" : workspaceScope;
     if (targetScope === "site") p.set("workspace", "site"); else p.delete("workspace");
     const queryString = p.toString();
@@ -799,16 +1170,31 @@ export function App() {
     applyFeedState(nextFeed); closeOverlays(); setTab(key);
   };
   const changeWorkspace = (next: WorkspaceScope) => {
-    const p = new URLSearchParams(writeFeedSearch(location.search, feedState));
+    const p = new URLSearchParams(feedReady ? writeFeedSearch(location.search, feedState) : location.search);
     if (next === "site") p.set("workspace", "site"); else p.delete("workspace");
     const value = p.toString();
     const url = tabUrl(location.pathname, value ? "?" + value : "", tab);
     if (url !== location.pathname + location.search + location.hash) history.pushState(history.state, "", url);
     closeOverlays(); setWorkspaceScope(next);
   };
+  /**
+   * 频道保存后：前台 tab 立刻换新配置；当前频道被删掉或隐藏时切到第一个可见频道，
+   * 否则会出现「没有任何 tab 高亮」的死状态。
+   */
+  const handleChannelsSaved = useCallback((next: ChannelConfig[], version: number) => {
+    setChannels(next);
+    setChannelsVersion(version);
+    // 只处理「当前频道没了」这一种情况（切到第一个可见频道）；
+    // 保存配置不动用户正在用的筛选：被移出频道的合法分类继续留在 URL 与请求里，
+    // 由服务端按「交集为空 = 命中 0 条」表达，而不是在这里把它悄悄删掉（见 R4/A2）。
+    const nextPreset = presetAfterSave(preset, next);
+    // 自动回落只改 preset：用户设的分类/时间/形态等筛选原样保留（S4）
+    if (nextPreset !== preset) switchPreset(nextPreset, { keepFilters: true });
+  }, [preset, switchPreset]);
 
 
-  const exportUrl = "/api/export?format=md&" + query.replace(/limit=\d+/, "limit=300");
+  // 配置没就绪时不给导出链接：那时的 query 还没按运行时频道校正（导出通道就会导出别的频道）
+  const exportUrl = feedReady ? "/api/export?format=md&" + query.replace(/limit=\d+/, "limit=300") : null;
 
 
   // 说明/RSS 入口：桌面侧栏与移动端品牌行共用同一份按钮，避免复制两份标记
@@ -825,6 +1211,7 @@ export function App() {
       <button
         type="button"
         onClick={() => setRssOpen(true)}
+        data-tour="rss"
         className={ICON_BTN}
         title={t("RSS 订阅地址")}
       >
@@ -864,7 +1251,7 @@ export function App() {
       )}
       <span
         className="hidden min-w-0 truncate text-[12px] font-medium text-ink-800 sm:inline"
-        title={`${me.name ?? me.username} · ${me.linuxdoId < 0 ? "GitHub" : t("LINUX DO 信任等级 {level}", { level: me.trustLevel })}`}
+        title={`${me.name ?? me.username} · ${me.linuxdoId === null ? t("本地账号") : me.linuxdoId < 0 ? "GitHub" : t("LINUX DO 信任等级 {level}", { level: me.trustLevel })}`}
       >
         {me.name ?? me.username}
       </span>
@@ -908,6 +1295,8 @@ export function App() {
     />
   );
 
+  // 登录墙：未登录访客只看得到登录页，工作台一个节点都不渲染（首屏就是登录）
+  if (wallScreen && bootData) return <LoginWall boot={bootData} initialHash={authHash} onAdmin={() => handleTab("admin")} />;
   return (
     <div className="workspace-shell flex min-h-screen flex-col bg-canvas lg:flex-row">
       {/* 左侧连续导轨（移动端为顶部收拢区） */}
@@ -925,14 +1314,16 @@ export function App() {
             <button type="button" onClick={() => setWelcomeOpen(true)} className={ICON_BTN} title={t("站点说明与使用提示")}>
               <BookOpen size={14} />
             </button>
-            {themeNode}
-            {langNode}
+            <span className="flex items-center gap-1" data-tour="appearance">
+              {themeNode}
+              {langNode}
+            </span>
             <details className="feed-more">
-              <summary aria-label={t("更多工具")} title={t("更多工具")}><MoreHorizontal size={16} aria-hidden="true" /></summary>
+              <summary aria-label={t("更多工具")} title={t("更多工具")} data-tour="rss"><MoreHorizontal size={16} aria-hidden="true" /></summary>
               <div className="feed-more-menu">
                 <button type="button" onClick={() => setRssOpen(true)}><Globe2 size={14} /> {t("RSS 订阅")}</button>
                 <a href={REPO_URL} target="_blank" rel="noreferrer"><Github size={14} /> GitHub</a>
-                {tab === "feed" && <a href={exportUrl}><Download size={14} /> {t("导出 Markdown")}</a>}
+                {tab === "feed" && exportUrl && <a href={exportUrl}><Download size={14} /> {t("导出 Markdown")}</a>}
               </div>
             </details>
             <button type="button" onClick={refreshAll} className={ICON_BTN} title={t("刷新数据")}>
@@ -945,14 +1336,16 @@ export function App() {
         <div className="mt-2 hidden items-center gap-1 px-1 lg:mt-0 lg:flex">
           {helpRssNode}
           {githubNode}
-          {themeNode}
-          {langNode}
-          <div className="ml-auto min-w-0">{accountNode}</div>
+          <span className="flex items-center gap-1" data-tour="appearance">
+            {themeNode}
+            {langNode}
+          </span>
+          <div className="ml-auto min-w-0" data-tour="account">{accountNode}</div>
         </div>
 
         {isPublicSite && (guest.hidden.length > 0 || guest.starred.length > 0 || guest.read.length > 0 || guest.blocked.length > 0) && (
           <div className="mt-2 rounded-md border border-ink-200 bg-surface-hover px-2.5 py-1.5 text-[11px] leading-relaxed text-ink-600">
-            {t("本机偏好：收藏 {starred} · 已读 {read} · 已关闭 {hidden}", { starred: guest.starred.length, read: guest.read.length, hidden: guest.hidden.length })}
+            {t("本机偏好：收藏 {starred} · 已读 {read} · 已关闭 {hidden}", { starred: guest.starred.length, read: guest.read.length, hidden: closedTotal })}
             {bootData?.loginEnabled && (
               <button
                 type="button"
@@ -977,7 +1370,7 @@ export function App() {
           </div>
         )}
         {/* 搜索框（/ 快捷键聚焦） */}
-        <div className="mt-2.5 flex items-center gap-1.5 lg:mt-0">
+        <div className="mt-2.5 flex items-center gap-1.5 lg:mt-0" data-tour="search">
           <div className="relative min-w-0 flex-1">
           <Search size={14} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-400" />
           <input
@@ -1079,6 +1472,7 @@ export function App() {
               key={t.key}
               type="button"
               data-tab={t.key}
+              data-tour={t.key === (adminReady ? "site" : "admin") ? "settings" : undefined}
               aria-label={t.label}
               aria-current={tab === t.key ? "page" : undefined}
               onClick={() => handleTab(t.key)}
@@ -1110,7 +1504,7 @@ export function App() {
           })}
           </nav>
           {/* 移动端账号入口：贴着导航右侧，不单独占一行 */}
-          <div className="shrink-0 lg:hidden">{accountNode}</div>
+          <div className="shrink-0 lg:hidden" data-tour="account">{accountNode}</div>
         </div>
         {tab !== "feed" && <nav className="mt-3 hidden border-t border-ink-200 pt-3 lg:block" aria-label={t("个人快捷入口")}>
           <div className="rail-section-label px-2.5 pb-1">{t("我的")}</div>
@@ -1141,7 +1535,7 @@ export function App() {
               24h <strong className="font-semibold text-ink-950">+{stats.data?.totals.last24h ?? "—"}</strong>
             </span>
             <a
-              href={exportUrl}
+              href={exportUrl ?? undefined}
               className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-ink-200 bg-surface text-ink-600 transition-colors hover:bg-surface-hover hover:text-ink-950"
               title={t("按当前筛选导出 Markdown")}
               aria-label={t("按当前筛选导出 Markdown")}
@@ -1212,8 +1606,8 @@ export function App() {
               </section>}
               {/* 移动端：频道胶囊 + 筛选/视图压成一行，省掉两条整行按钮 */}
               <div className="flex items-stretch border-b border-ink-200 bg-surface">
-                <div ref={channelRef} onScroll={syncChannelScroll} className="channel-nav no-scrollbar min-w-0 flex-1" role="group" aria-label={t("内容频道")}>
-                  {PRIMARY_CHANNELS.map((p) => (
+                <div ref={channelRef} onScroll={syncChannelScroll} className="channel-nav no-scrollbar min-w-0 flex-1" role="group" aria-label={t("内容频道")} data-tour="channels">
+                  {channelTabs.map((p) => (
                     <button
                       key={p.key}
                       type="button"
@@ -1235,6 +1629,7 @@ export function App() {
                   <span className="pointer-events-none absolute inset-y-0 -left-4 w-4 bg-gradient-to-l from-surface to-transparent" aria-hidden="true" />
                   <button
                     type="button"
+                    data-tour="filters"
                     onClick={() => setMobileFilterBar((v) => !v)}
                     className={
                       "relative inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors " +
@@ -1256,24 +1651,29 @@ export function App() {
                 </div>
               </div>
 
-              <FeedToolbar
+              <div data-tour="toolbar"><FeedToolbar
                 policyLabels={policyLabels}
-                loading={items.loading}
-                total={items.data?.total ?? 0}
+                loading={!feedReady || items.loading}
+                total={feedTotal}
                 view={viewMode}
                 onView={updateViewMode}
                 showSummary={showRowSummary}
                 canToggleSummary={viewMode === "compact"}
                 onToggleSummary={toggleRowSummary}
-                canMarkRead={visible.some((item) => !item.read)}
+                canMarkRead={personalStateReady && visible.some((item) => !item.read)}
                 onMarkRead={() => void markVisibleRead()}
-              />
+                canPersonalize={canPersonalize}
+                personalAvailable={sort === "score"}
+                personal={personalSort}
+                onTogglePersonal={togglePersonalSort}
+              /></div>
               {/* 筛选条（根据当前频道自适应隐藏无关的价格/方式筛选） */}
               <div
                 className={
                   "feed-controls border-b border-ink-200 bg-canvas/55 px-3.5 py-2.5 sm:px-6 sm:py-2 " +
                   (mobileFilterBar ? "block" : "hidden sm:block")
                 }
+                data-tour="filters"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
                   {/* 分类多选浮层（展开查看全部分类） */}
@@ -1293,7 +1693,7 @@ export function App() {
                         {categories.length === 0
                           ? t("分类")
                           : categories.length === 1
-                            ? t("分类：{name}", { name: t(categoryLabelForPreset(categories[0]!, preset)) })
+                            ? t("分类：{name}", { name: t(categoryLabelForPreset(categories[0]!, preset, channels)) })
                             : t("分类：已选 {n} 项", { n: categories.length })}
                       </span>
                       <ChevronDown size={12} />
@@ -1301,7 +1701,7 @@ export function App() {
                     {catOpen && (
                       <div id="category-filter-options" role="group" aria-label={t("筛选分类")} className="pop-enter panel absolute top-full left-0 z-40 mt-1.5 w-[260px] p-2.5 shadow-lg">
                         <div className="mb-2 flex items-center justify-between text-[11px] text-ink-500">
-                          <span>{preset === "news" ? t("要闻栏目（支持多选）") : preset === "info" ? t("行业资讯栏目（支持多选）") : preset === "deal" ? t("好价分类（支持多选）") : preset === "opensource" ? t("开源方向（支持多选）") : t("福利分类（支持多选）")}</span>
+                          <span>{preset === "news" ? t("要闻栏目（支持多选）") : preset === "info" ? t("行业资讯栏目（支持多选）") : preset === "deal" ? t("好价分类（支持多选）") : preset === "opensource" ? t("开源方向（支持多选）") : t("分类（支持多选）")}</span>
                           {categories.length > 0 && (
                             <button
                               type="button"
@@ -1315,7 +1715,8 @@ export function App() {
                         <div className="grid max-h-[240px] grid-cols-2 gap-1 overflow-auto">
                           {(() => {
                             const countMap = new Map((stats.data?.byCategory ?? []).map((c) => [c.category ?? "other", c.n]));
-                            const allowed = categoriesForPreset(preset);
+                            // 降级时用请求口径（固定视图 = 全部分类），否则频道口径下这里会是空列表
+                            const allowed = categoriesForPreset(requestFeed.preset, channels);
                             const ordered = [...allowed].sort((a, b) => (countMap.get(b) ?? 0) - (countMap.get(a) ?? 0));
                             return ordered.map((key) => {
                               const n = countMap.get(key) ?? 0;
@@ -1339,7 +1740,7 @@ export function App() {
                                         : "border-ink-100 bg-canvas/70 text-ink-400 hover:bg-ink-100")
                                   }
                                 >
-                                  <span className="truncate">{t(categoryLabelForPreset(key, preset))}</span>
+                                  <span className="truncate">{t(categoryLabelForPreset(key, requestFeed.preset, channels))}</span>
                                   <span className={"ml-1 font-mono text-[11px] " + (checked ? "text-accent/75" : "text-ink-400")}>
                                     {n}
                                   </span>
@@ -1359,7 +1760,8 @@ export function App() {
                     className="h-8 cursor-pointer rounded-lg border border-ink-200 bg-surface px-2.5 text-[12px] font-medium text-ink-700 outline-none transition-colors hover:border-ink-300 hover:bg-surface-hover focus:border-accent"
                     title={t("内容形态")}
                   >
-                    <option value="auto">{t("形态：")}{preset === "verified" ? t("真福利") : preset === "deal" ? t("好价") : preset === "opensource" ? t("开源") : preset === "news" ? t("要闻") : preset === "info" ? t("资讯") : t("全部")}</option>
+                    {/* 继承自频道的默认标签按**实际请求口径**算：降级成「全部收录」时不能还写「真福利」 */}
+                    <option value="auto">{t("形态：")}{t(inheritedFilterLabels(requestFeed.preset).kind)}</option>
                     <option value="all">{t("形态：全部（含其它）")}</option>
                     {KIND_ORDER.map((k) => (
                       <option key={k} value={k}>
@@ -1408,7 +1810,7 @@ export function App() {
                         title={t(OBTAIN_HINT[obtain] ?? "获取方式")}
                       >
                         <option value="auto">
-                          {t("方式：")}{preset === "verified" ? t("白嫖+条件") : t("不限")}
+                          {t("方式：")}{t(inheritedFilterLabels(requestFeed.preset).obtain)}
                         </option>
                         <option value="all">{t("方式：全部（含抽奖/试用）")}</option>
                         <option value="free">{t("仅直接白嫖")}</option>
@@ -1428,7 +1830,7 @@ export function App() {
                     title={t("发布时间窗口")}
                   >
                     <option value="auto">
-                      {t("时间：")}{preset === "verified" ? t("7天内") : t("不限")}
+                      {t("时间：")}{t(inheritedFilterLabels(requestFeed.preset).range)}
                     </option>
                     <option value="all">{t("时间：不限")}</option>
                     <option value="1d">{t("24 小时内")}</option>
@@ -1489,7 +1891,7 @@ export function App() {
                   onRemove={removeFilter}
                   onReset={resetFilters}
                   sourceName={sourceName}
-                  categoryName={(category) => t(categoryLabelForPreset(category, preset))}
+                  categoryName={(category) => t(categoryLabelForPreset(category, preset, channels))}
                 />
                 {tab === "feed" && mobileFilterBar && (
                   <details className="mobile-source"><summary>{t("快捷视图与数据源")}</summary>{sourcePanelNode}</details>
@@ -1497,11 +1899,28 @@ export function App() {
 
               </div>
               {activeFilterCount > 0 && !mobileFilterBar && <div className="flex items-center justify-between gap-3 border-b border-ink-100 bg-brand-subtle/40 px-3.5 py-2 text-[12px] sm:hidden">
-                <button type="button" onClick={() => setMobileFilterBar(true)} className="min-w-0 truncate text-ink-700">{t("已筛选 {n} 项", { n: activeFilterCount })}{source ? ` · ${sourceName(source)}` : ""}{categories.length ? ` · ${categories.map((cat) => t(categoryLabelForPreset(cat, preset))).join("、")}` : ""} · {t("查看条件")}</button>
+                <button type="button" onClick={() => setMobileFilterBar(true)} className="min-w-0 truncate text-ink-700">{t("已筛选 {n} 项", { n: activeFilterCount })}{source ? ` · ${sourceName(source)}` : ""}{categories.length ? ` · ${categories.map((cat) => t(categoryLabelForPreset(cat, preset, channels))).join("、")}` : ""} · {t("查看条件")}</button>
                 <button type="button" onClick={resetFilters} className="shrink-0 font-medium text-accent">{t("清除")}</button>
               </div>}
 
-
+              {/* 频道配置还没回来：只占位，不发请求也不显示空态 */}
+              {!feedReady && (
+                <div role="status" className="flex flex-col items-center gap-3 px-6 py-20 text-center">
+                  <Loader2 size={18} className="animate-spin text-ink-300" />
+                  <p className="text-[13px] text-ink-500">{t("频道配置加载中…")}</p>
+                  {/* 卡住的请求最多等 8 秒就会落到 error；这里再给一个手动出口，不必整页刷新 */}
+                  <button type="button" onClick={retryChannels} className="rounded-md border border-ink-200 px-3 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100">{t("重新加载")}</button>
+                </div>
+              )}
+              {/* 配置加载失败：不冒用出厂频道，改用固定视图继续可用；标题按**实际视图**写，不写原频道名 */}
+              {channelsStatus === "error" && (
+                <div role="alert" className="mx-3.5 my-3 flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-lg border border-alert-border bg-alert-subtle px-3 py-2 text-[12px] text-alert sm:mx-6">
+                  <span className="font-medium">{t("正在显示「{view}」", { view: t(presets.find((p) => p.key === requestFeed.preset)?.label ?? "全部收录") })}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{t("频道配置加载失败，暂时只列出固定视图")}</span>
+                  <button type="button" onClick={retryChannels} className="rounded border border-alert-border px-2 py-0.5 font-medium hover:bg-ink-100">{t("重新加载")}</button>
+                </div>
+              )}
               {items.error && (
                 <div role="alert" className="mx-3.5 my-3 rounded-xl border border-alert-border bg-alert-subtle p-4 text-[13px] text-alert sm:mx-6 sm:my-4">
                   {t("加载失败：")}{items.error} <button type="button" onClick={items.reload} className="ml-2 underline">{t("重新加载")}</button>
@@ -1519,6 +1938,7 @@ export function App() {
                   {visible.map((item) => (
                     <Fragment key={item.id}>
                       <CompactRow
+                        canLike={canLike}
                         item={item}
                         showSummary={showRowSummary}
                         sourceName={sourceName}
@@ -1571,6 +1991,7 @@ export function App() {
                 >
                   {visible.map((item) => (
                     <ItemCard
+                      canLike={canLike}
                       key={item.id}
                       item={item}
                       sourceName={sourceName}
@@ -1587,16 +2008,22 @@ export function App() {
                 </div>
               )}
 
-              {!items.loading && !items.error && !visible.length && (
+              {feedReady && !items.loading && !items.error && !visible.length && (
                 <div className="panel mx-3.5 my-3 flex flex-col items-center gap-3 px-6 py-20 text-center sm:mx-6 sm:my-4">
                   <Radar size={28} className="text-ink-300" />
-                  <div className="text-[17px] font-medium text-ink-900">{preset === "hidden" ? t("还没有已关闭的内容") : preset === "starred" ? t("还没有符合条件的收藏") : t("当前条件下暂无内容")}</div>
+                  <div className="text-[17px] font-medium text-ink-900">{preset === "hidden" && guestMode && guest.hidden.length > 0 ? t("本机记录里没有能显示的条目") : preset === "hidden" ? t("还没有已关闭的内容") : preset === "starred" ? t("还没有符合条件的收藏") : t("当前条件下暂无内容")}</div>
                   <p className="max-w-md text-[13px] leading-relaxed text-ink-500">
-                    {preset === "hidden" ? t("列表里点“不想看”的内容会来到这里，需要时可恢复。") : preset === "starred" ? t("点资源旁的星标即可收藏；已收藏但未显示时，可先清除筛选。") : t("「{channel}」暂时没有匹配结果，可以清除条件或浏览全部收录。", { channel: PRESETS.find((p) => p.key === preset)?.label ?? t("当前频道") })}
+                    {preset === "hidden" && guestMode && guest.hidden.length > 0
+                      ? t("本机记录 {n} 条，但没有能显示的条目（可能已下线或对你隐藏）", { n: guest.hidden.length })
+                      : preset === "hidden" ? t("列表里点“不想看”的内容会来到这里，需要时可恢复。") : preset === "starred" ? t("点资源旁的星标即可收藏；已收藏但未显示时，可先清除筛选。") : t("「{channel}」暂时没有匹配结果，可以清除条件或浏览全部收录。", { channel: presets.find((p) => p.key === preset)?.label ?? t("当前频道") })}
                   </p>
-                  {preset === "pan" && isPublicSite && <p className="max-w-md text-[12px] leading-relaxed text-ink-500">{t("网盘与网课条目的可见范围由站点访问策略决定；第三方分享请核对来源与版权。")}</p>}
+                  {/* 合规说明：当前频道里有对游客隐藏的分类（默认 pan/course），不再硬编码 preset==="pan" */}
+                  {guestMode && guestHidden.length > 0 && categoriesForPreset(preset, channels).some((cat) => guestHidden.includes(cat)) && <p className="max-w-md text-[12px] leading-relaxed text-ink-500">{t("网盘与网课条目的可见范围由站点访问策略决定；第三方分享请核对来源与版权。")}</p>}
                   <div className="flex gap-2">
                     {activeFilterCount > 0 && <button type="button" onClick={resetFilters} className="rounded-md border border-ink-200 px-4 py-2 text-[12px] font-medium text-ink-700 hover:bg-ink-100">{t("清除当前条件")}</button>}
+                    {preset === "hidden" && guestMode && guest.hidden.length > 0 && closedResolved && (
+                      <button type="button" onClick={pruneClosed} className="rounded-md border border-ink-200 px-4 py-2 text-[12px] font-medium text-ink-700 hover:bg-ink-100">{t("清理失效记录")}</button>
+                    )}
                     <button type="button" onClick={() => { resetFilters(); setPreset("all"); }} className="rounded-md bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover">{t("浏览全部收录")}</button>
                   </div>
                 </div>
@@ -1622,7 +2049,7 @@ export function App() {
               onHours={setHotHours}
               onScope={setHotScope}
               onReload={hot.reload}
-              onSearchWord={(w) => handleTab("feed", { ...DEFAULT_FEED_STATE, search: w, preset: hotScope === "news" ? "news" : hotScope === "info" ? "info" : hotScope === "deals" ? "verified" : "all" })}
+              onSearchWord={(w) => handleTab("feed", { ...DEFAULT_FEED_STATE, search: w, preset: resolveChannelKey(hotScope === "news" ? "news" : hotScope === "info" ? "info" : hotScope === "deals" ? "verified" : "all") })}
               onJumpCategory={(cat) => {
                 const targetPreset =
                   hotScope === "news" || cat === "news"
@@ -1630,7 +2057,7 @@ export function App() {
                     : hotScope === "info" || cat === "stock" || cat === "tech" || cat === "finance"
                       ? "info"
                       : "all";
-                handleTab("feed", { ...DEFAULT_FEED_STATE, preset: targetPreset, categories: [cat] });
+                handleTab("feed", { ...DEFAULT_FEED_STATE, preset: resolveChannelKey(targetPreset), categories: [cat] });
               }}
               onOpenItem={async (id) => {
                 const epoch = overlayEpoch.current;
@@ -1663,6 +2090,7 @@ export function App() {
               pickedDate={pickedDate}
               onPickDate={setPickedDate}
               canAdmin={adminReady}
+              canLike={canLike}
               onRunDaily={async () => {
                 notify(t("正在生成今日精选…"));
                 const res = await fetch("/api/digests/run", { method: "POST" });
@@ -1753,6 +2181,7 @@ export function App() {
               preview={pushPreview}
               logs={pushLogs.data?.logs ?? []}
               sources={sources.data?.sources ?? []}
+              channels={channels}
               onSave={async (p: Partial<PushSettings>) => {
                 const res = await fetch(pushBase ?? "/api/push", {
                   method: "PATCH",
@@ -1825,7 +2254,25 @@ export function App() {
             {bootData.loginEnabled && <button type="button" className="rounded-md bg-solid px-4 py-2 text-[13px] text-on-solid" onClick={() => { setAuthHash(null); setAuthOpen(true); }}>{t("登录")}</button>}
             <button type="button" className="scope-link ml-3" onClick={() => handleTab("feed")}>{t("回到资源流")}</button>
           </div>}
-          {me && tab === "me" && bootData && <UserPushPanel key={me.id} boot={bootData} />}
+          {me && tab === "me" && bootData && (
+            <div className="space-y-3">
+              <AccountPanel boot={bootData} />
+              <UserPushPanel key={me.id} boot={bootData} />
+            </div>
+          )}
+          {adminReady && tab === "site" && (
+            <ChannelsPanel
+              channels={channels}
+              defaults={defaultChannels}
+              guestHidden={guestHidden}
+              status={channelsStatus}
+              version={channelsVersion}
+              configError={channelsConfigError}
+              onReload={reloadChannels}
+              onSaved={handleChannelsSaved}
+              onNotify={notify}
+            />
+          )}
           {adminReady && tab === "site" && <SiteAdminPanel onPublicConfigChange={boot.reload} />}
           {adminReady && tab === "ops" && (
             <OpsPanel
@@ -1934,6 +2381,7 @@ export function App() {
 
       {detail && (
         <ItemDetailDrawer
+          canLike={canLike}
           item={detail}
           loading={detailLoading}
           error={detailError}
@@ -2001,7 +2449,10 @@ export function App() {
         />
       )}
 
-      {rssOpen && bootData && <RssModal boot={bootData} currentQuery={query} onClose={() => setRssOpen(false)} />}
+      {rssOpen && bootData && <RssModal boot={bootData} currentQuery={query} channels={channels} onClose={() => setRssOpen(false)} />}
+
+      {/* 聚光灯导览：目标位置靠 data-tour 属性找，不侵入业务组件 */}
+      {bootData && <TourOverlay open={tourOpen} steps={tourStepList} onClose={closeTour} />}
 
       
     </div>

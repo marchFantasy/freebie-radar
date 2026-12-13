@@ -720,7 +720,7 @@ export function OpsPanel({
   const errorCount = sources.filter((s) => s.enabled && (s.last_status === "failed" || s.last_status === "degraded")).length;
 
   const [retention, setRetention] = useState<RetentionSettings | null>(null);
-  const [retCounts, setRetCounts] = useState<{ total: number; active: number; ignored: number; starred: number } | null>(null);
+  const [retCounts, setRetCounts] = useState<{ total: number; active: number; ignored: number; starred: number; softDeleted: number } | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const [cleanPreview, setCleanPreview] = useState<Record<string, number> | null>(null);
 
@@ -759,9 +759,9 @@ export function OpsPanel({
       const j = (await r.json()) as { settings: RetentionSettings; counts: typeof retCounts };
       setRetention(j.settings);
       setRetCounts(j.counts);
-      onNotify?.("保留策略已保存");
+      onNotify?.(t("保留策略已保存"));
     } else {
-      onNotify?.("保存失败");
+      onNotify?.(t("保存失败"));
     }
   };
 
@@ -778,7 +778,7 @@ export function OpsPanel({
         const j = (await r.json()) as { deleted: Record<string, number>; counts: typeof retCounts };
         setCleanPreview(j.deleted);
         setRetCounts(j.counts);
-        onNotify?.("清理完成");
+        onNotify?.(t("清理完成"));
       }
     } finally {
       setCleaning(false);
@@ -1609,7 +1609,7 @@ export function OpsPanel({
                 <Trash2 size={15} className="text-accent" /> {t("数据保留与自动清理")}
               </div>
               <p className="mt-0.5 text-[12px] text-ink-500">
-                {t("修改天数后失焦即保存；收藏条目永久保留不删除。")}
+                {t("修改天数后失焦即保存；收藏条目永久保留不删除。手动关闭的条目到期后只做软删（可恢复），不会物理删除。")}
               </p>
             </div>
             {retCounts && (
@@ -1617,18 +1617,25 @@ export function OpsPanel({
                 {t("在库")} <span className="font-mono font-medium text-ink-800">{retCounts.total}</span>{t(" · 收藏")}{" "}
                 <span className="font-mono font-medium text-code">{retCounts.starred}</span>{t(" · 已关闭")}{" "}
                 <span className="font-mono font-medium">{retCounts.ignored}</span>
+                {retCounts.softDeleted > 0 && (
+                  <>
+                    {t(" · 已软删")} <span className="font-mono font-medium">{retCounts.softDeleted}</span>
+                  </>
+                )}
               </span>
             )}
           </div>
 
           {retention && (
-            <div className="grid gap-3 sm:grid-cols-5">
+            <div className="grid gap-3 sm:grid-cols-4">
               {[
                 { key: "itemDays" as const, label: t("非福利条目"), hint: t("天") },
                 { key: "keptDays" as const, label: t("AI 判福利"), hint: t("天") },
                 { key: "ignoredDays" as const, label: t("手动关闭"), hint: t("天") },
                 { key: "pushLogDays" as const, label: t("推送日志"), hint: t("天") },
                 { key: "digestDays" as const, label: t("每日精选"), hint: t("天") },
+                { key: "runDays" as const, label: t("运行记录"), hint: t("天") },
+                { key: "cacheDays" as const, label: t("外部检索缓存"), hint: t("天") },
               ].map((f) => (
                 <label key={f.key} className="block rounded-lg border border-ink-200 bg-surface-hover p-3">
                   <span className="mb-1.5 block text-[12px] font-medium text-ink-700">{f.label}</span>

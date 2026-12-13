@@ -402,16 +402,32 @@ RSSHub 确实有 `/weibo/user/:uid`、`/weibo/keyword/:keyword` 路由，但公�
 
 采集器已实现的能力：搜索 + 盯人两种模式可同时配、白名单/排除词（含擦边与私服）、同文案指纹合并（保留互动量最高的一条）、正文首句切标题（按 `。！？，；` 切）。
 ### 9.7 踩坑：改 `SEEDS` 不影响已存在的源
+### 9.7 `SEEDS` 与库里的源：谁能覆盖谁
 
-`ensureSources()` 的 SQL 是 `ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind` —— **只同步 name / kind，不动 config / enabled / interval_sec**（故意为之：运维台手改过的配置不能被内置值覆盖）。
+`ensureSources()` 现在的规则（`src/server/collectors/index.ts`）：
 
-所以本地调 `SEEDS` 后如果发现行为没变，先查库：
+| 字段 | 行为 |
+|---|---|
+| `name` | **永不覆盖**。管理员在面板上改的名字不会被下一次采集改回 |
+| `kind` | 每次按 `SEEDS` 同步（面板没有编辑入口，属于种子所有权字段） |
+| `config` / `interval_sec` | **只在种子指纹变化时**覆盖（指纹 = `kind + config + intervalSec` 的 sha256，存在独立表 `source_seed_versions(source_id, hash, updated_at)`）；种子没变就保留管理员的调整 |
+| `enabled` | 永不覆盖（面板开关说了算） |
+
+指纹机制解决了「改 `SEEDS` 对老库不生效」的老问题：以前只有 `ensureSources()` 里那 9 条**精确字符串匹配**的老库补丁能升级默认 config，用户把 config 改过一个字符就永远升不上去。那 9 条补丁仍然保留（`deprecated` 注释），只负责「迁移前配置还是某版旧默认值」的库；新增/修改默认配置请直接改 `SEEDS`，指纹会自动生效。
+
+老库首次升级（`source_seed_versions` 里没有这一行）：只回填指纹、**不动**已有 config / interval，避免把管理员手调过的值一次冲掉；随后那 9 条补丁再处理历史默认值。
+
+`enabled` 的语义要单独说：它是**新建行的默认值**，只在 `INSERT` 时写一次。之后无论是 seed 的日常同步、还是指纹变化那一次 `config` 覆盖，都**不会**动 `enabled`——管理员的启停开关永远优先。反过来也要记住：把某个源在种子里改成 `enabled: false`，只对**新库**生效，已经存在的老库不会因此被关掉。所以「生产上手动关掉的源」如果想让新机器也默认关，必须同时改 `SEEDS`（2026-12-07 已按生产实况补了 16 个：bili-freebies、cheapshark-free、rss-chinanews-scroll/world、rss-freebieshark/freeflys/freestufftimes/heyitsfree、rss-lowendtalk、rss-ozbargain、rss-reddit-apphookup/efreebies/freebies/freeebooks/freegames/freegamesonsteam）。
+
+所以调完 `SEEDS` 发现行为没变时，先查库确认指纹：
 
 ```sql
-SELECT id, enabled, config FROM sources WHERE id = '…';
+SELECT source_id, hash, updated_at FROM source_seed_versions WHERE source_id = '…';
 ```
 
-实测就踩过：把 `nga-carpool` 的 `categoryHint` 从 `carpool` 改成不设置，重跑后 28 条仍然被判成 `carpool`，原因是库里的旧 config 还在。手动 `UPDATE sources SET config = …` 后才生效。
+`source_seed_versions` 是内部账本，`/api/sources` 不会返回它。想强制套用当前种子：`DELETE FROM source_seed_versions WHERE source_id = '…'`（下次 `ensureSources()` 会回填但不改配置），或者直接 `UPDATE sources SET config = …`。
+
+实测就踩过：把 `nga-carpool` 的 `categoryHint` 从 `carpool` 改成不设置，重跑后 28 条仍然被判成 `carpool`，原因是库里的旧 config 还在（当时只能手动 `UPDATE`）。现在同样的场景只要改 `SEEDS`，指纹一变就会自动套用。
 
 顺带记录 613 版块的分类结论：内容是团购/拼单（`辉山纯牛奶20盒30元`、`三人团 芬达5瓶7.9元`），**既不是 carpool（拼车/合租）也不是 other**：
 
@@ -431,3 +447,87 @@ SELECT id, enabled, config FROM sources WHERE id = '…';
 - **`kindHint: info`**：它报的是「额度变了」而不是「有个东西能领」。默认按资讯走，真该算福利的（新增免费层模型、送额度）由 AI 审核升回 `freebie`；缩水通告由 `REVOKED_FREE`（含「免费档不再含」「免费额度缩水/收紧/减少」）在规则侧就挡掉。
 
 量与留存：该 feed 全量约 100 条、**每天新增 1–3 条**；条目走全局留存默认值（普通 60 天 / 收藏 180 天），对库和推送无压力。
+
+## V2EX 三个源为什么看起来像「空转」（2026-12-11 实测）
+
+线上 `/api/sources` 曾出现过 `v2ex-free` items=1、`v2ex-deals` items=6、`v2ex-cloud` items=3，同时 `last_status=ok` 且每几分钟跑一次。看起来像抓不到，实测**采集完全正常**，是下面三个事实叠加出来的假象。
+
+### 1. v1 接口只有 10 条的窗口，且不能翻页
+
+`src/server/collectors/v2ex.ts` 走的是 `https://www.v2ex.com/api/topics/show.json?node_name=<node>`：一次返回该节点**最新 10 个主题**（按 `created` 倒序），`&page=2` 会原样返回第一页，没有 offset/limit。所以：
+
+- 高频轮询（free 是 120s）不会漏新帖 —— 每轮 `fetched=10`，新帖一定在窗口里；
+- 但**回填不出来**：一个帖一旦掉出这 10 条，采集器再也看不到它。
+
+`free`（免费赠送）节点本来就是低频：2026-12-09 09:17 之后到 12-11 上午没有新主题，所以那一轮轮采集全在刷新同一批帖子。
+
+### 2. 90% 以上的 `skipped` 是 `existing`，不是丢数据
+
+`runs` 表现成的证据（生产库，2026-12-10 起 1.5 天）：
+
+| 源 | 运行次数 | fetched | inserted | skipped |
+|---|---|---|---|---|
+| v2ex-free | 595 | 5 950 | 0 | 5 950 |
+| v2ex-deals | 299 | 2 990 | 5 | 2 985 |
+| v2ex-cloud | 59 | 590 | 8 | 582 |
+
+同一个窗口每 2 分钟刷一遍，命中 `(source_id, external_id)` 的更新路径，就是 `existing`。以前这四个出口全都记在 `skipped` 一个数里，所以「源在空转」和「源一切正常」在监控上一模一样。现在 `runs.drops` 把 `skipped` 拆开：
+
+```json
+{"invalid":0,"existing":10,"stale":0,"unique":0}
+```
+
+- `invalid`：`enrichItem()` 返回 null（标题清洗后为空 / URL 归一化后为空）
+- `existing`：同 `source_id + external_id` 已在库，本轮只刷新 —— **正常稳态**
+- `stale`：`published_at` 早于插入线（见下），入库也活不过下一次清理
+- `unique`：`url_key` 撞唯一索引（同一条链接被别的行先占了）
+
+`GET /api/runs` 在**服务端把这一列解析成对象**返回（`drops: {"existing":10}`），NULL 或坏 JSON 回落 `null`、接口不报错；`[collect] …` 日志里也会打 `drops={…}`（全 0 时不打，避免噪声）。
+
+### 3. 真正把条目删掉的是保留策略，不是采集
+
+生产库现在的 `settings.retention = {"itemDays":7,"keptDays":30,…}`（2026-12-11 由运维在生产 PATCH，改前为 1/5）。`src/server/retention.ts` 的两条计划：非福利按 `itemDays` 删、`ai_keep=1` 的按 `keptDays` 删，物理删除。
+
+#### 现行配置（7/30）的生产实测
+
+配置写入后运维在生产跑了一次 `POST /api/retention/preview`（只统计不删，配置写入后**没有手动触发 `run`**）：待删条数 **989 → 1**（过期福利 516→0、过期非福利 473→1），容器 `RestartCount=0`。三个 V2EX 源的 `items` 随采集回升：v2ex-free 1→5、v2ex-deals 6→10、v2ex-cloud 3→11。
+
+这里要分清两件事：**989→1 的直接原因是删除线放宽**（1/5 天 → 7/30 天，原先几乎每条都算过期），**插入线收窄（下面那条公式）负责的是不再往「已过删除线、仍在插入线内」的那一段塞新行**。两个数一升一降，正好对上。
+
+#### 改前（1/5）的 3/6/1 复现记录（不是现状）
+
+**以下数字是在改前参数 `itemDays=1 / keptDays=5` 下复现的**，用来解释当时线上为什么是 3/6/1；生产已于 2026-12-11 改为 7/30。当时把线上真实的 30 条 V2EX 条目灌进隔离库、按 1/5 跑一次 `runCleanup()`，结果正好落到线上的 3/6/1：
+
+```
+清理前： cloud=10 deals=10 free=10
+清理后： cloud=3  deals=6  free=1      ← 与当时 /api/sources 的 items 完全一致
+```
+
+紧接着再采一轮：窗口里仍在 7 天插入线以内的帖被重建（`inserted`），更老的记 `stale` —— 于是在 1/5 下库稳定在 3/6/1，永远不会再涨。也就是说 **在 1/5 这套参数下**，`items=1` 的真实含义是「这个节点最近 `keptDays=5` 天只产出过 1 条」，而不是「采集器坏了」；换成 7/30 后两条删除线分别是 7 天（非福利）和 30 天（`ai_keep=1`），口径跟着变，别再拿 5 天去读现在的 `items`。
+
+插入线的判据是 `max(min(itemDays, keptDays), 7)` 天（`src/server/collectors/index.ts` 的 `staleCutoffMs`）。在 `min(itemDays, keptDays) ≥ 7` 的前提下，它与上面两条清理计划对齐（条件与反例见下）：非福利按 `itemDays` 删、`ai_keep=1` 的按 `keptDays` 删，一条条目活多久取决于它落在哪一侧，所以取两侧的下界。旧写法只看 `keptDays`：7/30 下插入线是 30 天、删除线只有 7 天，落在这 23 天里的条目每轮都被「清理删掉 → 采集重建」，`first_seen_at` 反复重置、AI 分类重复消耗；默认 60/180 时这条缝宽 120 天。
+
+对齐是条件式，不是「两边严格相等」（插入线与清理读的是同一列 `COALESCE(published_at, first_seen_at)`）：
+
+- **`min(itemDays, keptDays) ≥ 7`**：插入线 = `min(itemDays, keptDays)`。本例 7/30（`itemDays ≤ keptDays`）下它正好等于非 `ai_keep` 的删除线 `itemDays`=7 —— 入库的条目活得过下一次清理，对齐成立。
+- **`min(itemDays, keptDays) < 7`**：地板接管，插入线 = 7 > `itemDays`，`[itemDays, 7)` 这一段仍会 churn —— 生产改前的 1/5 就是这样：3 天前的条目采集插进来、清理按 1 天删掉、下一轮采集又插回来。
+
+也别读成「两条删除线一样长」：`ai_keep=1` 的条目本来就按 `keptDays` 活，能进 7~30 天那一段 —— **这是保留语义，不是 bug**。插入线只保证「入库的条目至少活得到下一次清理」，不要求两条删除线等宽。
+
+`tests/ingest-stale-line.test.ts` 用行为反推插入线天数（不照抄表达式）来断言这两条关系：7/30 下 `插入线 ≥ itemDays`，1/5 下 `插入线 > itemDays`；1/5 的 churn 是用例里显式记录的现状（不是期望行为，断言照常通过）。
+
+代价要写清楚：**历史回填窗口随之变窄，且不可逆**。7/30 下插入线从 30 天收到 7 天，现在被判 `stale` 的老条目不会入库；之后再调大 `itemDays`，**丢的只是超出上游窗口的那部分** —— RSS/HTML 源里仍在窗口内的条目会随下一轮采集自己回来，而 V2EX 只有最新 10 条窗口，滚出去的丢了就是丢了。
+
+## linuxdo 的 `published_at` 可信吗（2026-12-11 实测）
+
+结论：**可信，不需要回填**。`linuxdo.ts` 取的是 RSS `<pubDate>`，Discourse 的 `pubDate` 就是主题的 `created_at`：
+
+| topic | 库 `published_at` | RSS `pubDate` 原文 | 主题页 `created_at` | 首帖 `created_at` | 库 `first_seen_at` |
+|---|---|---|---|---|---|
+| 3343495 | 08:36:22 | Fri, 11 Dec 2026 08:36:22 +0000 | 08:36:22.074 | 08:36:22.256 | 08:36:36 |
+| 3343462 | 08:31:22 | Fri, 11 Dec 2026 08:31:22 +0000 | 08:31:22.999 | 08:31:23.103 | 08:36:36 |
+| 3343383 | 08:21:30 | Fri, 11 Dec 2026 08:21:30 +0000 | 08:21:30.818 | 08:21:30.969 | 08:36:36 |
+
+秒级一致；抓取时间只落在 `first_seen_at`（差 14s ~ 16min，就是采集间隔 + AI 排队）。全库 308 条 `linuxdo-welfare` 里 `published_at` 空值 0 条，298 条在发布后 1 小时内入库、10 条在 1~24 小时内，没有一条晚于 24 小时。
+
+`latest.rss` 兜底路径的语义相同（同样是 `created_at`），所以「抓取时间被写成发布时间」这件事**没有发生**；把 30 分钟的入库延迟说成「源慢」，是拿错了指标。

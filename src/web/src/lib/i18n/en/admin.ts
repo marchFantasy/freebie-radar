@@ -75,11 +75,15 @@ export const EN_ADMIN: Record<string, string> = {
   "检查历史分类": "Audit past classifications",
   " · 已扫描 {scanned} 条，{rerouted} 条分类待修正": " · scanned {scanned}, {rerouted} to fix",
   " · 载入中": " · loading",
-  "检查最近最多 6000 条有效资源；修正分类并重算分数，不调用付费 AI、不触发推送、不改变收藏和隐藏状态。新规则无法保证零误判，请先查看样本。":
-    "Scans up to 6000 recent active items; fixes categories and recomputes scores without calling paid AI, sending push, or touching starred and hidden state. New rules are not guaranteed to be error free, so check the samples first.",
+  "分批扫描全部有效资源；修正分类并重算分数，不调用付费 AI、不触发推送、不改变收藏和隐藏状态。新规则无法保证零误判，请先查看样本。":
+    "Scans all active items in batches; fixes categories and recomputes scores without calling paid AI, sending push, or touching starred and hidden state. New rules are not guaranteed to be error free, so check the samples first.",
   "重新检查": "Scan again",
-  "按当前分类规则修正最近 6000 条资源？不会调用 AI 或推送。":
-    "Fix the latest 6000 items with the current classification rules? No AI call and no push.",
+  "按当前分类规则修正全部有效资源？不会调用 AI 或推送。":
+    "Fix all active items with the current classification rules? No AI call and no push.",
+  " · 尚未审计": " · not audited yet",
+  " · 审计中，已扫描 {n} 条": " · auditing, {n} scanned",
+  " · 快照已过期（约 {hours} 小时前）": " · snapshot expired (about {hours}h old)",
+  "审计中…": "Auditing…",
   "已修正 {rerouted} 条分类，重算 {updated} 条分数": "Fixed {rerouted} classifications, recomputed {updated} scores",
   "修正历史误分（0 Token）": "Fix past misclassifications (0 tokens)",
   "试算标题与误判反例（不调用 AI）": "Try a title and false-positive cases (no AI call)",
@@ -147,6 +151,24 @@ export const EN_ADMIN: Record<string, string> = {
   "注册名额上限": "Registration slots",
   "0 = 不限；满了只挡新注册，老用户照常登录":
     "0 = unlimited; when full only new sign-ups are blocked, existing users still log in",
+  // 登录墙（LOGIN_REQUIRED + 站点级 Feed Token）
+  "登录墙": "Sign-in wall",
+  "开启后未登录访客只看得到登录页；RSS 订阅改用站点级 token。开关由 LOGIN_REQUIRED 环境变量控制，改完重启生效。":
+    "When on, visitors only see the sign-in page and RSS uses the site-level token. The switch lives in the LOGIN_REQUIRED env var — restart to apply.",
+  "生效中": "Active",
+  "未启用": "Off",
+  "未登录访客访问任何数据接口都会得到 401，只有 OAuth 登录与站点元信息放行。":
+    "Signed-out visitors get 401 on every data endpoint; only OAuth sign-in and site metadata pass.",
+  "当前访客可匿名浏览；开启需要 SITE_MODE=public 且配好任一登录方式。":
+    "Visitors can browse anonymously right now; enabling needs SITE_MODE=public and at least one configured sign-in method.",
+  "站点级 Feed 链接": "Site-level feed URL",
+  "重置": "Reset",
+  "重置失败": "Reset failed",
+  "已重置，旧链接立即失效": "Reset — the old URL stops working immediately",
+  "token 来自 SITE_FEED_TOKEN 环境变量，面板改不了；要换请在部署配置里修改后重启。":
+    "The token comes from the SITE_FEED_TOKEN env var and cannot be changed here; edit the deployment config and restart.",
+  "重置后旧 token 立即失效，已分发的订阅链接需要重新分发。":
+    "Resetting invalidates the old token immediately; already-shared feed URLs must be redistributed.",
   "邀请码": "Invite codes",
   "核销是原子的（BEGIN IMMEDIATE + 条件 UPDATE），并发不会超发；老用户永远免码。":
     "Redemption is atomic (BEGIN IMMEDIATE + conditional UPDATE), so concurrency never over-issues; existing users never need a code.",
@@ -166,8 +188,8 @@ export const EN_ADMIN: Record<string, string> = {
   "停用": "Disable",
   "删除": "Delete",
   "已注册用户（{n}）": "Registered users ({n})",
-  "封禁会同时清掉该用户的登录态；个人 Bot 推送也会随之停用。":
-    "Banning also clears that user's session; their personal bot push stops as well.",
+  "封禁会同时清掉该用户的登录态；个人 Bot 推送也会随之停用。本地账号没有第三方授权，只能由管理员在这里创建。":
+    "Banning also clears that user's session; their personal bot push stops as well. Local accounts have no third-party login and can only be created here by the administrator.",
   "还没有用户": "No users yet",
   "收藏 {starred} · 关闭 {hidden}": "starred {starred} · hidden {hidden}",
   "· 个人推送": "· personal push",
@@ -176,7 +198,13 @@ export const EN_ADMIN: Record<string, string> = {
   "已解封": "Unbanned",
   "解封": "Unban",
   "封禁": "Ban",
-  "入站公告": "Inbound announcement",
+  "入站公告与新手引导": "Inbound announcement & first-run tour",
+  "公告按版本提示一次，不阻断浏览；聚光灯导览会带新访客走一遍主要入口。两者各自有版本号，改版本号后所有人下次进站重看一次。":
+    "The announcement shows once per version and never blocks browsing; the spotlight tour walks new visitors through the main entry points. Each has its own version — bumping it makes everyone see it once again.",
+  "启用新手导览": "Enable the first-run tour",
+  "当前导览 v{n}": "Tour v{n}",
+  "查看导览": "Preview the tour",
+  "重置导览（所有人重看）": "Reset the tour (everyone sees it again)",
   "按版本号只弹一次；点「保存并重新弹出」会让所有访客下次进站重新看到。":
     "Shown once per version; “save and show again” makes every visitor see it again on their next visit.",
   "标题": "Title",

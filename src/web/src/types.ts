@@ -1,4 +1,5 @@
 import type { AiProtocol } from "../../shared/ai-protocol.ts";
+import type { AiModelProfile } from "../../shared/ai-model.ts";
 
 export type Item = {
   id: number;
@@ -29,6 +30,7 @@ export type Item = {
   read: boolean;
   status: string;
   starred: boolean;
+  liked: boolean;
   ai: { keep?: boolean; reason?: string; category?: string; obtain?: string; quality?: number } | null;
   first_seen_at: string;
   last_seen_at: string;
@@ -197,7 +199,12 @@ export type PushPayload = {
     pushedLastHour: number;
     pushedLast24h: number;
     totalPushed: number;
+    /** 队列里还能发的条数（不含已放弃重试 / 永久失败的） */
     queued: number;
+    /** 重试到上限后放弃的条数（留在 push_pending 里供排查） */
+    givenUp: number;
+    /** 4xx 配置性错误、一次都不重试的条数 */
+    permanentlyFailed: number;
     lastHourLogs: number;
     failures: number;
   };
@@ -212,8 +219,12 @@ export type AiSourceMode = "all" | "exclude" | "only";
 
 export type AiSettings = {
   enabled: boolean;
-  /** 协议类型：缺省/空值沿用 Chat Completions；response 使用 Responses。 */
+  /** 协议类型：缺省/空值沿用 Chat Completions；response 使用 Responses；anthropic 使用 Anthropic Messages。 */
   protocol?: AiProtocol;
+  /** 当前模型的容量与能力档案；探测或手填。 */
+  profile?: AiModelProfile;
+  /** 选中的思考档位；空串表示不发思考参数。 */
+  reasoningLevel?: string;
   baseUrl: string;
   /** 只在本地表单里用；服务端返回的是打码值 */
   apiKey: string;
@@ -345,6 +356,8 @@ export type RetentionSettings = {
   ignoredDays: number;
   pushLogDays: number;
   digestDays: number;
+  runDays: number;
+  cacheDays: number;
   auto: boolean;
 };
 
